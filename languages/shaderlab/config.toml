@@ -1,5 +1,5 @@
 name = "ShaderLab"
-grammar = "hlsl"
+grammar = "shaderlab"
 path_suffixes = ["shader"]
 line_comments = ["// "]
 block_comment = ["/*", "*/"]

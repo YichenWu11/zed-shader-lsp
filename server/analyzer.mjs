@@ -1668,7 +1668,77 @@ export function getCodeActions(doc, _range, context) {
   return actions;
 }
 
-export function getInlayHints(doc, range, config = {}) {
+export const SEMANTIC_TOKEN_TYPES = [
+  "struct",
+  "type",
+  "function",
+  "macro",
+  "property",
+  "parameter",
+  "variable",
+];
+
+export const SEMANTIC_TOKEN_MODIFIERS = ["declaration", "readonly"];
+
+function extractParamNameFromLabel(paramLabel) {
+  if (!paramLabel) return "";
+  let cleaned = paramLabel.split("=")[0].split(":")[0].replace(/\[[^\]]*\]/g, "").trim();
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return "";
+  const last = tokens[tokens.length - 1];
+  return /^[A-Za-z_]\w*$/.test(last) ? last : "";
+}
+
+function findSingleLineCalls(codeLine) {
+  const calls = [];
+  const identRe = /\b([A-Za-z_]\w*)\s*\(/g;
+  let match;
+  while ((match = identRe.exec(codeLine)) !== null) {
+    const callee = match[1];
+    if (BUILTIN_NAMES.has(callee) && !BUILTIN_SIGNATURES.has(callee)) continue;
+    const openIdx = match.index + match[0].length - 1;
+    // Skip if preceded by `.` (member call) or looks like a function definition/declaration
+    const beforeCallee = codeLine.slice(0, match.index).trimEnd();
+    if (beforeCallee.endsWith(".")) continue;
+    if (/^\s*(?:(?:inline|static|extern|export)\s+)*[A-Za-z_]\w*(?:<[^>]+>)?$/.test(beforeCallee)) {
+      continue;
+    }
+
+    let depth = 1;
+    let closeIdx = -1;
+    const args = [];
+    let argStart = openIdx + 1;
+
+    for (let i = openIdx + 1; i < codeLine.length; i++) {
+      const ch = codeLine[i];
+      if (ch === "(" || ch === "[" || ch === "{") depth++;
+      else if (ch === ")" || ch === "]" || ch === "}") {
+        depth--;
+        if (depth === 0) {
+          closeIdx = i;
+          args.push({ text: codeLine.slice(argStart, i), start: argStart });
+          break;
+        }
+      } else if (ch === "," && depth === 1) {
+        args.push({ text: codeLine.slice(argStart, i), start: argStart });
+        argStart = i + 1;
+      }
+    }
+
+    if (closeIdx !== -1 && args.length >= 2) {
+      calls.push({ callee, args });
+    }
+  }
+  return calls;
+}
+
+export function getInlayHints(
+  doc,
+  range,
+  symbolStore = null,
+  openDocsByPath = new Map(),
+  config = {}
+) {
   if (config.inlayHints === false) return [];
   const startLine = range?.start?.line ?? 0;
   const endLine = range?.end?.line ?? Math.max(0, doc.lines.length - 1);
@@ -1706,5 +1776,177 @@ export function getInlayHints(doc, range, config = {}) {
     }
   }
 
+  // 3. Parameter name hints for multi-argument calls (>= 2 args)
+  if (config.parameterInlayHints !== false && symbolStore) {
+    const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+    const fnMap = new Map();
+    for (const src of [doc, ...includedDocs]) {
+      for (const fn of src.functions || []) {
+        if (!fnMap.has(fn.name)) fnMap.set(fn.name, []);
+        fnMap.get(fn.name).push(fn);
+      }
+    }
+
+    const codeLines = doc.codeOnlyLines || doc.lines;
+    const fnDeclLines = new Set((doc.functions || []).map((f) => f.line));
+
+    for (let line = Math.max(0, startLine); line <= Math.min(codeLines.length - 1, endLine); line++) {
+      if (doc.shaderLab && !isInsideCodeBlock(doc.shaderLab, line)) continue;
+      if (fnDeclLines.has(line)) continue;
+      const codeLine = codeLines[line];
+      if (!codeLine || !codeLine.includes("(") || /^\s*#/.test(codeLine)) continue;
+
+      const calls = findSingleLineCalls(codeLine);
+      for (const call of calls) {
+        let paramNames = null;
+        const fnOverloads = fnMap.get(call.callee);
+        if (fnOverloads && fnOverloads.length > 0) {
+          const exact =
+            fnOverloads.find((f) => (f.paramsList || []).length === call.args.length) ||
+            fnOverloads[0];
+          if (exact?.paramsList?.length >= call.args.length) {
+            paramNames = exact.paramsList.map((p) => p.name);
+          }
+        } else if (BUILTIN_SIGNATURES.has(call.callee)) {
+          const bSig = BUILTIN_SIGNATURES.get(call.callee);
+          if (bSig.params.length >= call.args.length) {
+            paramNames = bSig.params.map(extractParamNameFromLabel);
+          }
+        }
+        if (!paramNames) continue;
+
+        for (let a = 0; a < call.args.length; a++) {
+          const pName = paramNames[a];
+          if (!pName) continue;
+          const rawArg = call.args[a].text;
+          const trimmed = rawArg.trim();
+          if (!trimmed) continue;
+          // Skip redundant hints when the argument already ends with the same name (e.g. `IN.normalWS` for `normalWS`)
+          const tailIdent = trimmed.match(/([A-Za-z_]\w*)$/)?.[1];
+          if (tailIdent && tailIdent.toLowerCase() === pName.toLowerCase()) continue;
+
+          const leadingSpaces = rawArg.length - rawArg.trimStart().length;
+          hints.push({
+            position: { line, character: call.args[a].start + leadingSpaces },
+            label: `${pName}:`,
+            kind: 2, // InlayHintKind.Parameter
+            paddingRight: true,
+          });
+        }
+      }
+    }
+  }
+
   return hints;
+}
+
+export function getSemanticTokens(doc, symbolStore, openDocsByPath, config = {}) {
+  if (config.semanticTokens === false) return { data: [] };
+
+  const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+  const sources = [doc, ...includedDocs];
+
+  const structNames = new Set();
+  const typedefNames = new Set();
+  const functionNames = new Set();
+  const macroNames = new Set();
+  const propertyNames = new Set();
+  const resourceNames = new Set();
+
+  for (const src of sources) {
+    for (const st of src.structs || []) structNames.add(st.name);
+    for (const td of src.typedefs || []) typedefNames.add(td.name);
+    for (const fn of src.functions || []) functionNames.add(fn.name);
+    for (const mac of src.macros || []) macroNames.add(mac.name);
+    for (const prop of src.properties || []) propertyNames.add(prop.name);
+    for (const cb of src.cbuffers || []) {
+      for (const f of cb.fields || []) propertyNames.add(f.name);
+    }
+    for (const v of src.variables || []) {
+      if (v.scopeStartLine === -1 || v.scopeStartLine === undefined) {
+        if (!propertyNames.has(v.name)) resourceNames.add(v.name);
+      }
+    }
+  }
+
+  // Group scoped params & local vars by line range for fast lookup
+  const scopedParams = (doc.variables || []).filter((v) => v.isParam && v.scopeStartLine >= 0);
+  const scopedLocals = (doc.variables || []).filter((v) => !v.isParam && v.scopeStartLine >= 0);
+
+  const codeLines = doc.codeOnlyLines || doc.lines;
+  const data = [];
+  let prevLine = 0;
+  let prevChar = 0;
+
+  const emitToken = (line, startChar, length, typeIdx, modMask = 0) => {
+    const deltaLine = line - prevLine;
+    const deltaStart = deltaLine === 0 ? startChar - prevChar : startChar;
+    data.push(deltaLine, deltaStart, length, typeIdx, modMask);
+    prevLine = line;
+    prevChar = startChar;
+  };
+
+  const identRe = /[A-Za-z_]\w*/g;
+
+  for (let line = 0; line < codeLines.length; line++) {
+    if (doc.shaderLab && !isInsideCodeBlock(doc.shaderLab, line)) continue;
+    const text = codeLines[line];
+    if (!text) continue;
+
+    // Collect active params/locals on this line
+    let activeParamSet = null;
+    let activeLocalSet = null;
+    for (const p of scopedParams) {
+      if (isVariableInScope(p, line)) {
+        if (!activeParamSet) activeParamSet = new Set();
+        activeParamSet.add(p.name);
+      }
+    }
+    for (const lv of scopedLocals) {
+      if (isVariableInScope(lv, line)) {
+        if (!activeLocalSet) activeLocalSet = new Set();
+        activeLocalSet.add(lv.name);
+      }
+    }
+
+    identRe.lastIndex = 0;
+    let m;
+    while ((m = identRe.exec(text)) !== null) {
+      const word = m[0];
+      const start = m.index;
+      // Skip member field names after `.` (keep struct field styling clean)
+      if (start > 0 && text[start - 1] === ".") continue;
+      if (BUILTIN_NAMES.has(word)) continue;
+
+      let typeIdx = -1;
+      let modMask = 0;
+
+      if (activeParamSet && activeParamSet.has(word)) {
+        typeIdx = 5; // parameter
+      } else if (activeLocalSet && activeLocalSet.has(word)) {
+        continue; // leave ordinary local variables to default syntax highlighting
+      } else if (structNames.has(word)) {
+        typeIdx = 0; // struct
+      } else if (typedefNames.has(word)) {
+        typeIdx = 1; // type
+      } else if (propertyNames.has(word)) {
+        typeIdx = 4; // property
+      } else if (macroNames.has(word)) {
+        typeIdx = 3; // macro
+      } else if (functionNames.has(word)) {
+        const after = text.slice(start + word.length);
+        const isCallOrPragma = /^\s*\(/.test(after) || /^\s*#\s*pragma\b/.test(text);
+        if (isCallOrPragma) typeIdx = 2; // function
+      } else if (resourceNames.has(word)) {
+        typeIdx = 6; // variable
+        modMask = 2; // readonly
+      }
+
+      if (typeIdx !== -1) {
+        emitToken(line, start, word.length, typeIdx, modMask);
+      }
+    }
+  }
+
+  return { data };
 }

@@ -11,8 +11,11 @@ import {
   getInlayHints,
   getReferences,
   getRenameEdits,
+  getSemanticTokens,
   getSignatureHelp,
   prepareRename,
+  SEMANTIC_TOKEN_MODIFIERS,
+  SEMANTIC_TOKEN_TYPES,
 } from "./analyzer.mjs";
 import { cancelDiagnostics, computeDiagnostics } from "./diagnostics.mjs";
 import { IncludeResolver, uriToPath } from "./includes.mjs";
@@ -36,6 +39,8 @@ let config = {
   maxIncludeFiles: 32,
   maxWorkspaceFiles: 500,
   inlayHints: true,
+  parameterInlayHints: true,
+  semanticTokens: true,
   reportMissingIncludes: false,
   enableDxc: false,
   autoDownloadDxc: true,
@@ -179,10 +184,17 @@ function handleMessage(msg) {
         foldingRangeProvider: true,
         codeActionProvider: true,
         inlayHintProvider: true,
+        semanticTokensProvider: {
+          legend: {
+            tokenTypes: SEMANTIC_TOKEN_TYPES,
+            tokenModifiers: SEMANTIC_TOKEN_MODIFIERS,
+          },
+          full: true,
+        },
       },
       serverInfo: {
         name: "zed-shader-lsp",
-        version: "0.4.0",
+        version: "0.5.0",
       },
     });
     return;
@@ -343,7 +355,23 @@ function handleMessage(msg) {
       sendResult(id, []);
       return;
     }
-    sendResult(id, getInlayHints(entry.doc, params?.range, config));
+    sendResult(
+      id,
+      getInlayHints(entry.doc, params?.range, symbolStore, openDocsByPath, config)
+    );
+    return;
+  }
+
+  if (method === "textDocument/semanticTokens/full") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, { data: [] });
+      return;
+    }
+    sendResult(
+      id,
+      getSemanticTokens(entry.doc, symbolStore, openDocsByPath, config)
+    );
     return;
   }
 

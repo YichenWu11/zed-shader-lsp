@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { detectDxcTarget, resolveDxcPath } from "../server/diagnostics.mjs";
 import { extractSymbolsFromText } from "../server/indexer.mjs";
+import { SEMANTIC_TOKEN_TYPES } from "../server/analyzer.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -950,5 +951,95 @@ test("v0.4 reading aids: #include_with_pragmas, CGIncludes, UE uplugin, Buffer[i
   } finally {
     await client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function decodeSemanticTokens(data, lines) {
+  const tokens = [];
+  let line = 0;
+  let col = 0;
+  for (let i = 0; i < data.length; i += 5) {
+    const deltaLine = data[i];
+    const deltaStart = data[i + 1];
+    const length = data[i + 2];
+    const typeIdx = data[i + 3];
+    const mods = data[i + 4];
+    line += deltaLine;
+    col = deltaLine === 0 ? col + deltaStart : deltaStart;
+    tokens.push({
+      line,
+      col,
+      length,
+      text: (lines[line] ?? "").slice(col, col + length),
+      type: SEMANTIC_TOKEN_TYPES[typeIdx],
+      mods,
+    });
+  }
+  return tokens;
+}
+
+test("v0.5 semanticTokens, parameter inlay hints, and ShaderLab grammar injection config", async () => {
+  // Verify ShaderLab dedicated grammar & HLSL injection wiring
+  const extToml = fs.readFileSync(path.join(REPO_ROOT, "extension.toml"), "utf8");
+  assert.ok(extToml.includes("[grammars.shaderlab]"));
+  const slConfig = fs.readFileSync(
+    path.join(REPO_ROOT, "languages", "shaderlab", "config.toml"),
+    "utf8"
+  );
+  assert.ok(slConfig.includes('grammar = "shaderlab"'));
+  const slInject = fs.readFileSync(
+    path.join(REPO_ROOT, "languages", "shaderlab", "injections.scm"),
+    "utf8"
+  );
+  assert.ok(slInject.includes('injection.language "HLSL"'));
+
+  const client = new LspTestClient();
+  const shaderPath = path.join(UNITY_ROOT, "Assets", "Shaders", "SampleLit.shader");
+  const shaderUri = pathToFileURL(shaderPath).href;
+  const shaderText = fs.readFileSync(shaderPath, "utf8");
+  const shaderLines = shaderText.split(/\r?\n/);
+
+  try {
+    const init = await client.request("initialize", {
+      workspaceFolders: [{ uri: pathToFileURL(UNITY_ROOT).href, name: "unity" }],
+    });
+    assert.ok(init.capabilities.semanticTokensProvider?.full);
+    client.notify("initialized", {});
+
+    client.notify("textDocument/didOpen", {
+      textDocument: {
+        uri: shaderUri,
+        languageId: "shaderlab",
+        version: 1,
+        text: shaderText,
+      },
+    });
+
+    // Semantic tokens classify structs, properties, parameters, and functions inside HLSLPROGRAM
+    const sem = await client.request("textDocument/semanticTokens/full", {
+      textDocument: { uri: shaderUri },
+    });
+    assert.ok(Array.isArray(sem?.data) && sem.data.length > 0);
+    const decoded = decodeSemanticTokens(sem.data, shaderLines);
+    assert.ok(decoded.some((t) => t.text === "Attributes" && t.type === "struct"));
+    assert.ok(decoded.some((t) => t.text === "_BaseColor" && t.type === "property"));
+    assert.ok(decoded.some((t) => t.text === "IN" && t.type === "parameter"));
+    assert.ok(decoded.some((t) => t.text === "ComputeRimLight" && t.type === "function"));
+
+    // Parameter inlay hints on ComputeRimLight(IN.normalWS, float3(0, 0, 1), _RimPower)
+    const rimCallLine = posOf(shaderText, "ComputeRimLight(").line;
+    const hints = await client.request("textDocument/inlayHint", {
+      textDocument: { uri: shaderUri },
+      range: {
+        start: { line: rimCallLine, character: 0 },
+        end: { line: rimCallLine + 1, character: 0 },
+      },
+    });
+    assert.ok(
+      hints.some((h) => h.position.line === rimCallLine && h.kind === 2 && h.label.endsWith(":")),
+      `Expected parameter inlay hint on ComputeRimLight call, got: ${JSON.stringify(hints)}`
+    );
+  } finally {
+    await client.close();
   }
 });

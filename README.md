@@ -10,8 +10,8 @@ zed-shader-lsp/
 ├── Cargo.toml            # Zed Wasm 扩展工程（zed_extension_api 0.7.0）
 ├── src/lib.rs            # Zed Wasm 扩展入口（拉起 Node.js LSP 并透传设置）
 ├── languages/
-│   ├── hlsl/             # .hlsl / .hlsli / .cginc / .hlslinc / .compute / .usf / .ush
-│   └── shaderlab/        # .shader（当前先复用 tree-sitter-hlsl 语法做基础高亮）
+│   ├── hlsl/             # .hlsl / .hlsli / .cginc / .hlslinc / .compute / .usf / .ush（tree-sitter-hlsl）
+│   └── shaderlab/        # .shader（专用 tree-sitter-shaderlab + HLSL 语法注入）
 ├── server/               # 纯 ESM、零外部依赖 Node.js LSP 服务端（Node >= 18）
 │   ├── index.mjs         # stdio JSON-RPC 2.0 主入口
 │   ├── builtins.mjs      # HLSL / ShaderLab / Unity & UE 常用宏与语义
@@ -38,7 +38,8 @@ zed-shader-lsp/
   - 多行函数声明/定义、函数重载（F12 返回多定义位置）、多行 `#define` 宏与 `typedef`/`using` 别名解析，自动忽略注释内的 `#include`/`#define`
   - **函数签名提示（Signature Help）**：支持项目函数（含重载）、函数宏、资源方法及 HLSL/引擎内建函数参数高亮
   - **全局工作区符号搜索（`workspace/symbol`，Zed `Ctrl+T`）与跨文件回退悬停/跳转/引用**：未显式 `#include` 或未打开的工程 Shader 文件中的函数/结构体/宏也可搜索、悬停、跳转与查找引用
-  - **长区块阅读辅助**：悬停 `#endif` / `ENDHLSL` 显示对应起始条件与行号，并对较长 `#if..#endif` 与 `HLSLPROGRAM..ENDHLSL` 区块提供行尾 Inlay Hint（可通过 `"inlayHints": false` 关闭）
+  - **专用 ShaderLab 语法树 + HLSL 注入与语义高亮（`semanticTokens`）**：`.shader` 块外使用专用 `tree-sitter-shaderlab` 解析 `Shader` / `Properties` / `SubShader` / `Pass` / `Tags` / `Stencil` 并在 Zed 左侧 Outline 原生展示，`HLSLPROGRAM`/`HLSLINCLUDE`/`CGPROGRAM`/`CGINCLUDE` 块内精确注入 `HLSL`；配合 LSP Semantic Tokens 语义区分结构体、类型别名、ShaderLab Property、`cbuffer` 成员、函数参数与宏
+  - **阅读辅助 Inlay Hints 与悬停**：悬停 `#endif` / `ENDHLSL` 显示对应起始条件与行号；自动为较长 `#if..#endif` 与 `HLSLPROGRAM..ENDHLSL` 提供行尾闭合提示，并为多参数函数调用提供形参名提示（支持 `"inlayHints"` / `"parameterInlayHints"` / `"semanticTokens"` 独立开关）
   - **同文件高亮（Document Highlight）与安全重命名（Rename）**：函数局部变量/参数重命名自动限定在当前函数作用域内
   - **层级大纲（Outline）与代码折叠（Folding Range）**：支持 `Shader` / `Properties` / `SubShader` / `Pass` / `HLSLPROGRAM` / `HLSLINCLUDE` / `struct` / `cbuffer` / 函数 / `#if..#endif` 折叠
   - **语法高亮与安全诊断 + 快速修复（Code Action）**：高亮 HLSL 内建类型、语义（`SV_Target` 等）、宏与 ShaderLab 渲染状态值；检查未闭合的 `HLSLPROGRAM`/`CGPROGRAM` 与 `#if`/`#ifdef`/`#ifndef` 并提供一键补全修复
@@ -117,7 +118,7 @@ zed-shader-lsp/
   - `"unityProjectRoot": "<path-to>/UnityProject"` / `"unityEditorPath": "<path-to>/UnityEditor"` / `"unityCGIncludesDir": "<path-to>/CGIncludes"`
   - `"unrealEngineRoot": "<path-to>/UnrealEngine"`
   - `"maxIncludeDepth": 3` / `"maxIncludeFiles": 32` / `"maxWorkspaceFiles": 500`
-  - `"inlayHints": true`（关闭 `#endif` / `ENDHLSL` 行尾阅读提示可设为 `false`）
+  - `"inlayHints": true` / `"parameterInlayHints": true` / `"semanticTokens": true`（可按喜好独立开关行尾提示、参数名提示与语义高亮）
   - `"dxcProfile": "ps_6_0"` / `"dxcEntry": "main"` / `"dxcArgs": []`
   - `"debug": true`（在 Zed 日志中查看服务端 stderr 输出）
 
@@ -129,8 +130,7 @@ zed-shader-lsp/
 node --test test/lsp.test.mjs
 ```
 
-## 后续演进建议
+## 后续可选方向
 
-1. 将 `languages/shaderlab` 的 grammar 升级为固定 commit 的专用 `tree-sitter-shaderlab` 并补齐 `injections.scm`，实现更精确的 ShaderLab + 嵌入 HLSL 高亮。
-2. 支持跨文件工作区级符号搜索（`workspace/symbol`）与未打开文件的全局引用索引。
-3. 针对 Unity `#pragma multi_compile` / UE 宏分支引入更细的变体感知分析（条件编译 `#ifdef` 灰显/分支筛选）。
+1. 针对 Unity `#pragma multi_compile` / UE 宏分支引入可选激活宏（`"defines": [...]`）的未激活分支灰显。
+2. 对接可选格式化器（`textDocument/formatting`）与面向 `.shader` 内部 `HLSLPROGRAM` 块的 DXC 诊断映射。
