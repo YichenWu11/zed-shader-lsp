@@ -208,9 +208,12 @@ export const HLSL_SEMANTICS = [
 ];
 
 export const ENGINE_MACROS = [
-  // Unity SRP / URP / Built-in
+  // Unity SRP / URP / Built-in / PostProcessing
   ["TEXTURE2D", "TEXTURE2D(textureName)", "Unity SRP macro: declares a 2D texture."],
+  ["TEXTURE2D_SAMPLER2D", "TEXTURE2D_SAMPLER2D(textureName, samplerName)", "Unity PostProcessing/SRP macro: declares a 2D texture and sampler pair."],
   ["TEXTURE2D_X", "TEXTURE2D_X(textureName)", "Unity XR/SRP macro: declares a stereo-aware 2D texture."],
+  ["TEXTURE2D_PARAM", "TEXTURE2D_PARAM(textureName, samplerName)", "Unity SRP macro: passes a 2D texture and sampler pair as function parameters."],
+  ["TEXTURE2D_ARGS", "TEXTURE2D_ARGS(textureName, samplerName)", "Unity SRP macro: passes a 2D texture and sampler pair as call arguments."],
   ["TEXTURECUBE", "TEXTURECUBE(textureName)", "Unity SRP macro: declares a cubemap texture."],
   ["TEXTURE3D", "TEXTURE3D(textureName)", "Unity SRP macro: declares a 3D volume texture."],
   ["TEXTURE2D_ARRAY", "TEXTURE2D_ARRAY(textureName)", "Unity SRP macro: declares a 2D texture array."],

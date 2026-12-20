@@ -42,6 +42,19 @@ const UNITY_TEXTURE_MACROS = new Map([
   ["DECLARE_TEXCUBE", "TextureCube"],
 ]);
 
+const UNITY_PAIR_MACROS = new Map([
+  ["TEXTURE2D_SAMPLER2D", ["Texture2D", "SamplerState"]],
+  ["TEXTURE2D_X_SAMPLER2D", ["Texture2D", "SamplerState"]],
+  ["TEXTURE2D_SHADOW_SAMPLER2D_SHADOW", ["Texture2D", "SamplerComparisonState"]],
+  ["TEXTURE2D_ARRAY_SAMPLER2D_ARRAY", ["Texture2DArray", "SamplerState"]],
+  ["TEXTURE3D_SAMPLER3D", ["Texture3D", "SamplerState"]],
+  ["TEXTURECUBE_SAMPLER_CUBE", ["TextureCube", "SamplerState"]],
+  ["TEXTURE2D_PARAM", ["Texture2D", "SamplerState"]],
+  ["TEXTURE2D_ARRAY_PARAM", ["Texture2DArray", "SamplerState"]],
+  ["TEXTURE3D_PARAM", ["Texture3D", "SamplerState"]],
+  ["TEXTURECUBE_PARAM", ["TextureCube", "SamplerState"]],
+]);
+
 const PRAGMA_ENTRY_KINDS = new Set([
   "vertex",
   "fragment",
@@ -49,6 +62,21 @@ const PRAGMA_ENTRY_KINDS = new Set([
   "hull",
   "domain",
   "kernel",
+]);
+
+const PRAGMA_KEYWORD_DIRECTIVES = new Set([
+  "multi_compile",
+  "multi_compile_local",
+  "multi_compile_vertex",
+  "multi_compile_fragment",
+  "multi_compile_local_vertex",
+  "multi_compile_local_fragment",
+  "shader_feature",
+  "shader_feature_local",
+  "shader_feature_vertex",
+  "shader_feature_fragment",
+  "shader_feature_local_vertex",
+  "shader_feature_local_fragment",
 ]);
 
 export function isShaderLabPath(filePath) {
@@ -174,6 +202,32 @@ function parseParamsWithLocations(rawParams, spanStartLine, spanLines, firstLine
   };
 
   for (const part of parts) {
+    // Handle Unity 2-arg parameter macros like `TEXTURE2D_PARAM(_MainTex, sampler_MainTex)`
+    const pairParam = part.text.match(
+      /^\s*([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*\)\s*$/
+    );
+    if (pairParam && UNITY_PAIR_MACROS.has(pairParam[1])) {
+      const [texType, sampType] = UNITY_PAIR_MACROS.get(pairParam[1]);
+      for (const [varName, varType] of [
+        [pairParam[2], texType],
+        [pairParam[3], sampType],
+      ]) {
+        const loc = locateName(part.offset, part.text, varName);
+        parsed.push({
+          name: varName,
+          type: varType,
+          baseType: varType,
+          qualifiers: [],
+          semantic: "",
+          ...loc,
+          signature: `${varType} ${varName} (from ${pairParam[1]})`,
+          isParam: true,
+          uri,
+        });
+      }
+      continue;
+    }
+
     const info = parseSingleParam(part.text);
     if (!info) continue;
     const loc = locateName(part.offset, part.text, info.name);
@@ -216,6 +270,47 @@ function parseVariableDeclarations(code, lineIdx, uri, scopeStartLine = -1, scop
         startChar: Math.max(0, startChar),
         endChar: Math.max(0, startChar) + varName.length,
         signature: `${macroName}(${varName}) // ${type}`,
+        scopeStartLine,
+        scopeEndLine,
+        uri,
+      },
+    ];
+  }
+
+  // Unity / PostProcessing 2-arg resource macros: TEXTURE2D_SAMPLER2D(_MainTex, sampler_MainTex);
+  const pairMacro = code.match(
+    /^\s*([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*\)\s*;?\s*$/
+  );
+  if (pairMacro && UNITY_PAIR_MACROS.has(pairMacro[1])) {
+    const macroName = pairMacro[1];
+    const [texType, sampType] = UNITY_PAIR_MACROS.get(macroName);
+    const texName = pairMacro[2];
+    const sampName = pairMacro[3];
+    const texStart = code.indexOf(texName, pairMacro.index + macroName.length);
+    const sampStart = code.indexOf(sampName, Math.max(0, texStart) + texName.length);
+    return [
+      {
+        name: texName,
+        type: texType,
+        baseType: texType,
+        semantic: "",
+        line: lineIdx,
+        startChar: Math.max(0, texStart),
+        endChar: Math.max(0, texStart) + texName.length,
+        signature: `${macroName}(${texName}, ${sampName}) // ${texType}`,
+        scopeStartLine,
+        scopeEndLine,
+        uri,
+      },
+      {
+        name: sampName,
+        type: sampType,
+        baseType: sampType,
+        semantic: "",
+        line: lineIdx,
+        startChar: Math.max(0, sampStart),
+        endChar: Math.max(0, sampStart) + sampName.length,
+        signature: `${macroName}(${texName}, ${sampName}) // ${sampType}`,
         scopeStartLine,
         scopeEndLine,
         uri,
@@ -445,6 +540,9 @@ export function extractSymbolsFromText(uri, text) {
   const variables = [];
   const includes = [];
   const pragmas = [];
+  const ppBlocks = [];
+  const unclosedDirectives = [];
+  const ppStack = [];
 
   // Map code lines to ShaderLab block index so brace depth resets cleanly per code block
   let prevBlockIdx = -1;
@@ -485,6 +583,11 @@ export function extractSymbolsFromText(uri, text) {
           }
         }
         activeFunction = null;
+      }
+      while (ppStack.length > 0) {
+        const open = ppStack.pop();
+        unclosedDirectives.push(open);
+        ppBlocks.push({ ...open, endLine: Math.max(open.startLine, lineIdx - 1) });
       }
       braceDepth = 0;
       prevBlockIdx = blockIdx;
@@ -565,6 +668,53 @@ export function extractSymbolsFromText(uri, text) {
         entryStartChar,
         entryEndChar,
       });
+
+      // Extract Unity #pragma multi_compile / shader_feature variant keywords
+      const pragmaTokens = textPart.split(/\s+/);
+      if (pragmaTokens.length >= 2 && PRAGMA_KEYWORD_DIRECTIVES.has(pragmaTokens[0])) {
+        const directiveKind = pragmaTokens[0];
+        let searchFrom = pragmaMatch[1].length + directiveKind.length;
+        for (let t = 1; t < pragmaTokens.length; t++) {
+          const kw = pragmaTokens[t];
+          if (!kw || kw === "_" || !/^[A-Za-z_]\w*$/.test(kw)) continue;
+          const kwStart = code.indexOf(kw, searchFrom);
+          if (kwStart !== -1) {
+            macros.push({
+              name: kw,
+              params: "",
+              body: "",
+              line: lineIdx,
+              endLine: lineIdx,
+              startChar: kwStart,
+              endChar: kwStart + kw.length,
+              signature: `#pragma ${directiveKind} ${kw}`,
+              isShaderKeyword: true,
+              uri,
+            });
+            searchFrom = kwStart + kw.length;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Track preprocessor #if / #ifdef / #ifndef / #endif blocks
+    const ppOpenMatch = code.match(/^\s*#\s*(if|ifdef|ifndef)\b(.*)$/);
+    if (ppOpenMatch) {
+      ppStack.push({
+        kind: `#${ppOpenMatch[1]}`,
+        condition: (ppOpenMatch[2] || "").trim(),
+        startLine: lineIdx,
+        startChar: code.indexOf("#"),
+      });
+      continue;
+    }
+    const ppEndMatch = code.match(/^\s*#\s*endif\b/);
+    if (ppEndMatch) {
+      if (ppStack.length > 0) {
+        const open = ppStack.pop();
+        ppBlocks.push({ ...open, endLine: lineIdx });
+      }
       continue;
     }
 
@@ -793,6 +943,11 @@ export function extractSymbolsFromText(uri, text) {
       }
     }
   }
+  while (ppStack.length > 0) {
+    const open = ppStack.pop();
+    unclosedDirectives.push(open);
+    ppBlocks.push({ ...open, endLine: lastLine });
+  }
 
   const properties = shaderLab
     ? shaderLab.properties.map((prop) => ({ ...prop, uri }))
@@ -813,6 +968,8 @@ export function extractSymbolsFromText(uri, text) {
     properties,
     includes,
     pragmas,
+    ppBlocks,
+    unclosedDirectives,
   };
 }
 

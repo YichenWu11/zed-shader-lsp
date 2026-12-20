@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import path from "node:path";
 import {
+  getCodeActions,
   getCompletions,
   getDefinition,
   getDocumentHighlights,
   getDocumentSymbols,
+  getFoldingRanges,
   getHover,
   getReferences,
   getRenameEdits,
@@ -14,9 +16,11 @@ import {
 import { cancelDiagnostics, computeDiagnostics } from "./diagnostics.mjs";
 import { IncludeResolver, uriToPath } from "./includes.mjs";
 import { extractSymbolsFromText, SymbolStore } from "./indexer.mjs";
+import { WorkspaceIndex } from "./workspace.mjs";
 
 const includeResolver = new IncludeResolver();
 const symbolStore = new SymbolStore(includeResolver);
+const workspaceIndex = new WorkspaceIndex(symbolStore);
 const openDocs = new Map(); // uri -> { uri, text, doc }
 const openDocsByPath = new Map(); // lower abs path -> doc
 const diagTimers = new Map();
@@ -27,6 +31,7 @@ let config = {
   unrealEngineRoot: null,
   maxIncludeDepth: 3,
   maxIncludeFiles: 32,
+  maxWorkspaceFiles: 500,
   reportMissingIncludes: false,
   enableDxc: false,
   autoDownloadDxc: true,
@@ -72,6 +77,7 @@ function applyConfig(raw) {
   config = { ...config, ...section };
   includeResolver.updateConfig(config);
   symbolStore.updateConfig(config);
+  workspaceIndex.updateConfig(config);
 }
 
 function applyIncrementalChanges(text, changes) {
@@ -144,6 +150,7 @@ function handleMessage(msg) {
       roots.push(params.rootPath);
     }
     includeResolver.setWorkspaceRoots(roots);
+    workspaceIndex.setRoots(roots);
     applyConfig(params?.initializationOptions);
     log("initialized roots:", roots.join(", "));
 
@@ -164,10 +171,13 @@ function handleMessage(msg) {
           prepareProvider: true,
         },
         documentSymbolProvider: true,
+        workspaceSymbolProvider: true,
+        foldingRangeProvider: true,
+        codeActionProvider: true,
       },
       serverInfo: {
         name: "zed-shader-lsp",
-        version: "0.2.0",
+        version: "0.3.0",
       },
     });
     return;
@@ -277,7 +287,8 @@ function handleMessage(msg) {
       params.position,
       includeResolver,
       symbolStore,
-      openDocsByPath
+      openDocsByPath,
+      workspaceIndex
     );
     sendResult(id, def);
     return;
@@ -290,6 +301,32 @@ function handleMessage(msg) {
       return;
     }
     sendResult(id, getDocumentSymbols(entry.doc));
+    return;
+  }
+
+  if (method === "workspace/symbol") {
+    const query = typeof params?.query === "string" ? params.query : "";
+    sendResult(id, workspaceIndex.searchSymbols(query, openDocsByPath));
+    return;
+  }
+
+  if (method === "textDocument/foldingRange") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, []);
+      return;
+    }
+    sendResult(id, getFoldingRanges(entry.doc));
+    return;
+  }
+
+  if (method === "textDocument/codeAction") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, []);
+      return;
+    }
+    sendResult(id, getCodeActions(entry.doc, params?.range, params?.context));
     return;
   }
 
@@ -329,7 +366,8 @@ function handleMessage(msg) {
         params.position,
         params.context,
         symbolStore,
-        openDocsByPath
+        openDocsByPath,
+        workspaceIndex
       )
     );
     return;

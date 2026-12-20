@@ -213,10 +213,28 @@ export async function computeDiagnostics(doc, text, includeResolver, config = {}
           end: { line: unclosed.startLine, character: unclosed.startKeyword.length },
         },
         severity: DiagnosticSeverity.Error,
+        code: `unclosed-block:${unclosed.endKeyword}`,
         source: "zed-shader-lsp",
         message: `Unclosed ${unclosed.startKeyword} block (expected ${unclosed.endKeyword}).`,
       });
     }
+  }
+
+  // Safe preprocessor #if / #ifdef / #ifndef pairing check
+  for (const unclosed of doc.unclosedDirectives || []) {
+    diagnostics.push({
+      range: {
+        start: { line: unclosed.startLine, character: Math.max(0, unclosed.startChar) },
+        end: {
+          line: unclosed.startLine,
+          character: Math.max(0, unclosed.startChar) + unclosed.kind.length,
+        },
+      },
+      severity: DiagnosticSeverity.Error,
+      code: "unclosed-pp:#endif",
+      source: "zed-shader-lsp",
+      message: `Unclosed ${unclosed.kind} directive (expected #endif).`,
+    });
   }
 
   // Optional missing #include warnings (off by default to avoid UE generated-header noise)

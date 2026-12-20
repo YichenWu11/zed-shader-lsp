@@ -17,9 +17,10 @@ zed-shader-lsp/
 │   ├── builtins.mjs      # HLSL / ShaderLab / Unity & UE 常用宏与语义
 │   ├── shaderlab.mjs     # ShaderLab 区块（Properties / SubShader / Pass / HLSLPROGRAM）解析
 │   ├── includes.mjs      # #include 解析（相对路径 + Unity Packages/Library + UE /Engine/）
-│   ├── indexer.mjs       # 符号索引（struct / cbuffer / function / #define / Property / #include）
-│   ├── analyzer.mjs      # 补全 / 悬停 / 跳转定义 / 文档大纲
-│   └── diagnostics.mjs   # ShaderLab 闭合检查 + 可选缺失 include 检查 + 可选 DXC 校验
+│   ├── indexer.mjs       # 符号索引（struct / cbuffer / function / #define / Property / #include / #if）
+│   ├── workspace.mjs     # 轻量工作区索引（workspace/symbol 与跨文件回退跳转/引用）
+│   ├── analyzer.mjs      # 补全 / 悬停 / 跳转 / 签名 / 引用 / 重命名 / 大纲 / 折叠 / 快速修复
+│   └── diagnostics.mjs   # ShaderLab 与 #if 闭合检查 + 可选缺失 include 检查 + 可选 DXC 校验
 └── test/
     ├── fixtures/         # Unity 与 UE 测试夹具
     └── lsp.test.mjs      # node:test 端到端 stdio LSP 与 DXC 测试
@@ -31,76 +32,99 @@ zed-shader-lsp/
   - 上下文感知与优先级排序补全：
     - `HLSLPROGRAM`/`CGPROGRAM` 外补全 ShaderLab 关键字、常用代码块片段与渲染状态值（`Cull` / `ZWrite` / `ZTest` / `Blend` 等）
     - 块内补全函数参数、局部变量、当前文件及递归 `#include` 符号、ShaderLab Property、`CBUFFER_START` 成员、`TEXTURE2D`/`SAMPLER` 资源、引擎宏与 HLSL 内建
-    - **成员访问补全/悬停/跳转（`.`）**：支持 `struct` 字段（含跨文件与链式访问）、HLSL 向量 swizzle 及 `Texture2D`/`StructuredBuffer`/`ByteAddressBuffer` 等资源方法
-  - `#pragma` 指令与入口函数补全（`#pragma vertex/fragment/kernel <fn>`），支持对 `#pragma` 入口名直接 F12 跳转到对应函数
+  - **成员访问补全/悬停/跳转（`.`）**：支持 `struct` 字段（含跨文件与链式访问）、HLSL 向量 swizzle 及 `Texture2D`/`StructuredBuffer`/`ByteAddressBuffer` 等资源方法（支持 `TEXTURE2D_SAMPLER2D`、`TEXTURE2D_PARAM` 等双参数宏）
+  - `#pragma` 指令与入口函数补全（`#pragma vertex/fragment/kernel <fn>`），支持 `#pragma` 入口名 F12 跳转，以及 `#pragma multi_compile` / `shader_feature` 变体关键字索引与跳转
   - `#include "..."` 路径补全与解析：支持相对路径、Unity `Packages/`（自动汇总 `Packages/`、`manifest.json` 与 `Library/PackageCache/`）与 `Assets/`
   - 多行函数声明/定义、函数重载（F12 返回多定义位置）、多行 `#define` 宏解析，自动忽略注释内的 `#include`/`#define`
   - **函数签名提示（Signature Help）**：支持项目函数（含重载）、函数宏、资源方法及 HLSL/引擎内建函数参数高亮
-  - **查找引用（References）、同文件高亮（Document Highlight）与安全重命名（Rename）**：函数局部变量/参数重命名自动限定在当前函数作用域内
-  - **层级文档大纲（Outline）**：`Shader` → `Properties` / `SubShader` → `Pass` → `struct`（含字段）/ `cbuffer`（含成员）/ 函数 / 宏
-  - `HLSLPROGRAM` / `CGPROGRAM` 缺少 `ENDHLSL` / `ENDCG` 报错提示
+  - **全局工作区符号搜索（`workspace/symbol`，Zed `Ctrl+T`）与跨文件回退跳转/引用**：未显式 `#include` 或未打开的工程 Shader 文件中的函数/结构体/宏也可搜索、跳转与查找引用
+  - **同文件高亮（Document Highlight）与安全重命名（Rename）**：函数局部变量/参数重命名自动限定在当前函数作用域内
+  - **层级大纲（Outline）与代码折叠（Folding Range）**：支持 `Shader` / `Properties` / `SubShader` / `Pass` / `HLSLPROGRAM` / `HLSLINCLUDE` / `struct` / `cbuffer` / 函数 / `#if..#endif` 折叠
+  - **语法高亮与安全诊断 + 快速修复（Code Action）**：高亮 HLSL 内建类型、语义（`SV_Target` 等）、宏与 ShaderLab 渲染状态值；检查未闭合的 `HLSLPROGRAM`/`CGPROGRAM` 与 `#if`/`#ifdef`/`#ifndef` 并提供一键补全修复
 - **Unreal Engine（`.usf` / `.ush`）**
   - `#include "/Engine/..."`、`"/Project/..."`、`"/Plugin/<Name>/..."` 虚拟路径解析、跳转与路径补全
   - **默认关闭 DXC 与缺失 `#include` 报错**，避免 UE 运行期生成头文件和引擎方言产生满屏误报
 - **可选 DXC 校验（自动托管）**
   - 开启 `enableDxc: true` 后自动按 `#pragma kernel/vertex/fragment` 或 `[numthreads]` 推断入口与 profile、自动注入工程 include 目录，并在快速编辑时取消过期 DXC 子进程
 
-## 零宿主机环境依赖（内置打包）
+## 环境依赖清单（在其他机器上配置）
 
-- **LSP 服务端内置**：`server/` 下的全部 ESM 模块会在编译 `extension.wasm` 时通过 `include_str!` 直接嵌入，首次启动自动释放到 Zed 扩展工作目录并按内容指纹自动更新，**无需在 `settings.json` 中手动配置 `serverPath`**。
-- **Node.js 运行时免安装**：直接复用 Zed 内置托管的 Node.js（`zed::node_binary_path()`），且服务端零第三方 npm 依赖，不依赖系统 `node`。
-- **可选 DXC 自动托管**：默认关闭 `enableDxc`（完全离线、零网络请求）。当开启 `enableDxc: true` 且未指定自定义 `dxcPath` 时，扩展会自动从微软官方 `microsoft/DirectXShaderCompiler` GitHub Releases 拉取并缓存对应平台的 `dxc`（Windows x64/arm64、Linux x64）到 Zed 扩展工作目录，无需本机预装 Vulkan SDK 或 Windows SDK（也可设 `"autoDownloadDxc": false` 关闭自动下载）。
+### 依赖矩阵
 
-## 运行服务端测试
+| 依赖项 | 是否需要手动安装 | 说明 |
+| --- | --- | --- |
+| **Zed 编辑器** | 必需 | 宿主编辑器 |
+| **Git** | 拉取源码时需要 | 用于 `git clone` 本仓库 |
+| **Rust（`rustup` / `cargo`）** | **开发扩展安装时必需** | Zed 执行 `zed: install dev extension` 时会现场调用 `cargo` 编译 `extension.wasm`（纯 `wasm32-wasip2` 目标，**不需要**安装 VS / MSVC / C 编译器；树语法 `hlsl.wasm` 由 Zed 自动下载 `wasi-sdk` 编译） |
+| **首次联网（GitHub / crates.io）** | **首次安装时必需** | 拉取 `zed_extension_api` crate 与 `tree-sitter-hlsl` 语法源码；安装完成后日常使用可完全离线 |
+| **Node.js / npm** | **不需要**（仅跑本地单测时需要 Node >= 18） | 运行时直接复用 Zed 内置托管的 Node.js（`zed::node_binary_path()`），且 `server/` 零外部 npm 依赖、全部代码已嵌入 `extension.wasm` |
+| **DXC（DirectX Shader Compiler）** | **不需要**（可选功能） | 默认 `enableDxc: false` 不使用 DXC。开启 `enableDxc: true` 时，Windows（x64/arm64）与 Linux（x64）会自动从微软官方 GitHub Release 下载并缓存 DXC 到 Zed 扩展目录；macOS 如需开启 DXC 可通过 Homebrew / Vulkan SDK 安装并放到 `PATH` 或配置 `dxcPath` |
+| **FXC（`fxc.exe`）** | **不需要** | 老一代仅 Windows 的 SM5 闭源编译器，现代 Unity URP/HDRP 与 UE5 已全面转向 DXC；本插件不依赖也不内置 FXC |
+| **Zed `settings.json` 配置** | **不需要** | 无需配置 `serverPath`，加载扩展后开箱即用 |
 
-无需 `npm install`（零外部依赖，需要 Node >= 18）：
+### 新机器快速安装步骤
+
+1. **安装 Rust（`rustup`）**：
+   - Windows：
+     ```powershell
+     winget install -e --id Rustlang.Rustup
+     ```
+   - macOS / Linux：
+     ```bash
+     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+     ```
+   安装完成后重启终端或 Zed，确保 `cargo` 与 `rustup` 在 `PATH` 中（Zed 会自动安装 `wasm32-wasip2` target）。
+2. **拉取仓库**：
+   ```bash
+   git clone https://github.com/YichenWu11/zed-shader-lsp.git
+   ```
+3. **在 Zed 中加载为开发扩展**：
+   按 `Ctrl+Shift+P`（macOS 为 `Cmd+Shift+P`），执行 **`zed: install dev extension`**，选择刚克隆的 `zed-shader-lsp` 目录即可直接生效，**无需修改 `settings.json`**。
+
+> 如果未来上架至 Zed 官方扩展市场（`zed-industries/extensions`），Zed CI 会预编译 `extension.wasm` 与语法 `.wasm`，届时新机器连 Rust 和 Git 都无需安装，直接在 Zed Extensions 面板一键安装即可。
+
+## 关于 DXC 与 FXC 的说明
+
+- **DXC 是用来做什么的？**
+  - 本插件的补全、悬停、跨文件跳转、签名提示、查找引用、重命名、大纲和 `HLSLPROGRAM`/`ENDHLSL` 配对检查全部由内置 Node.js LSP 独立完成，**不依赖 DXC**。
+  - **DXC**（微软基于 LLVM/Clang 的现代 HLSL 编译器，支持 SM6.0+ 及 SPIR-V）在本插件中是**可选的真实编译诊断后端**：仅在开启 `enableDxc: true` 时，对独立 `.hlsl` / `.compute` 做真实编译，报告未声明变量、类型不匹配、参数错误、语法错误等诊断。
+  - **为何默认关闭**：Unity `.shader` 与 UE `.usf`/`.ush` 高度依赖引擎编译期注入的宏、变体与运行期生成头文件，直接跑 DXC 容易误报；适合在独立 `.hlsl`/`.compute` 或配齐 `includeDirs`/`dxcArgs` 时按需开启。
+- **需要 FXC 吗？**
+  - **不需要**。FXC 是微软停止功能演进的老一代仅 Windows 闭源编译器（最高 SM5.1），无法跨平台自动分发，而现代 Unity URP/HDRP 和 UE5 已统一转向 DXC（且 DXC 支持 `-HV 2016`/`-HV 2018` 等旧语法兼容选项）。
+
+## 可选配置（`settings.json`）
+
+在 Zed 的 `settings.json`（Windows: `%APPDATA%\Zed\settings.json`，macOS/Linux: `~/.config/zed/settings.json`）中按需覆盖：
+
+```json
+"lsp": {
+  "zed-shader-lsp": {
+    "settings": {
+      "includeDirs": [],
+      "reportMissingIncludes": false,
+      "enableDxc": false,
+      "autoDownloadDxc": true,
+      "dxcPath": "auto"
+    }
+  }
+}
+```
+
+- 如需启用 DXC 校验，将 `"enableDxc": true` 并重启语言服务即可自动下载并缓存官方 DXC；若希望指向本机已安装的 DXC，可将 `"dxcPath"` 填为具体路径（并可设 `"autoDownloadDxc": false`）。
+- 如在本地修改 `server/` 脚本调试且不想每次重编译 Wasm，可选配 `"serverPath": "<path-to>/zed-shader-lsp/server/index.mjs"` 临时覆盖内置服务端。
+- 如打开的大型工程不在工作区根目录内，还可显式指定：
+  - `"unityProjectRoot": "<path-to>/UnityProject"`
+  - `"unrealEngineRoot": "<path-to>/UnrealEngine"`
+  - `"maxIncludeDepth": 3` / `"maxIncludeFiles": 32` / `"maxWorkspaceFiles": 500`
+  - `"dxcProfile": "ps_6_0"` / `"dxcEntry": "main"` / `"dxcArgs": []`
+  - `"debug": true`（在 Zed 日志中查看服务端 stderr 输出）
+
+## 运行本地测试
+
+仅开发者本地跑单元测试时需要 Node >= 18（无需 `npm install`）：
 
 ```powershell
 node --test test/lsp.test.mjs
-```
-
-## 在 Zed 中安装为开发扩展
-
-> Zed 加载本地开发扩展时会通过 Rust 将扩展编译为 `extension.wasm`（`wasm32-wasip2`，纯 Wasm 编译无需本机 MSVC 链接器）。
-
-1. **安装 Rust（`rustup`）**（仅本地源码开发扩展时需要）：
-   ```powershell
-   winget install -e --id Rustlang.Rustup
-   ```
-2. **加载开发扩展**：
-   在 Zed 中按 `Ctrl+Shift+P`，执行 **`zed: install dev extension`**，选择本仓库根目录即可**开箱即用**，无需任何 `settings.json` 配置。
-3. **可选配置**（在 Zed 的 `settings.json` 中按需覆盖，Windows: `%APPDATA%\Zed\settings.json`，macOS/Linux: `~/.config/zed/settings.json`）：
-   ```json
-   "lsp": {
-     "zed-shader-lsp": {
-       "settings": {
-         "includeDirs": [],
-         "reportMissingIncludes": false,
-         "enableDxc": false,
-         "autoDownloadDxc": true,
-         "dxcPath": "auto"
-       }
-     }
-   }
-   ```
-   - 如需启用 DXC 校验，将 `"enableDxc": true` 并重启语言服务即可自动下载并缓存官方 DXC；若希望指向本机已安装的 DXC，可将 `"dxcPath"` 填为具体路径。
-   - 如在本地调试未重新打包的 `server/` 脚本，仍可选配 `"serverPath": "<path-to>/zed-shader-lsp/server/index.mjs"` 临时覆盖内置服务端。
-   - 如打开的大型工程不在工作区根目录内，还可显式指定：
-     - `"unityProjectRoot": "<path-to>/UnityProject"`
-     - `"unrealEngineRoot": "<path-to>/UnrealEngine"`
-     - `"maxIncludeDepth": 3` / `"maxIncludeFiles": 32`
-     - `"dxcProfile": "ps_6_0"` / `"dxcEntry": "main"` / `"dxcArgs": []`
-     - `"debug": true`（在 Zed 日志中查看服务端 stderr 输出）
-
-## 后续初始化 Git 仓库
-
-项目已内置 `.gitignore`，随时可初始化：
-
-```powershell
-cd zed-shader-lsp
-git init
-git add .
-git commit -m "feat: initial zed-shader-lsp scaffold and Node LSP server"
 ```
 
 ## 后续演进建议

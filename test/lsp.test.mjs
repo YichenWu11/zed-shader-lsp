@@ -625,3 +625,143 @@ test("detectDxcTarget auto-detects compute kernel and shader stage pragmas", () 
     { profile: "cs_6_5", entry: "Custom" }
   );
 });
+
+test("Unity TEXTURE2D_SAMPLER2D, pragma keywords, workspace/symbol, foldingRange, and quick-fix codeAction", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "shader-lsp-v03-"));
+  const libPath = path.join(tmpDir, "SharedLib.hlsl");
+  const shaderPath = path.join(tmpDir, "Copy.shader");
+  const libUri = pathToFileURL(libPath).href;
+  const shaderUri = pathToFileURL(shaderPath).href;
+
+  fs.writeFileSync(
+    libPath,
+    [
+      "float4 HelperPostProcess(float4 c)",
+      "{",
+      "    return saturate(c);",
+      "}",
+    ].join("\n"),
+    "utf8"
+  );
+
+  const shaderText = [
+    'Shader "Hidden/PostProcessing/Copy"',
+    "{",
+    "    HLSLINCLUDE",
+    "    #pragma multi_compile _ _KILL_NAN_ON",
+    "    TEXTURE2D_SAMPLER2D(_MainTex, sampler_MainTex);",
+    "",
+    "    float4 SampleHelper(TEXTURE2D_PARAM(tex, samp), float2 uv)",
+    "    {",
+    "        return tex.Sample(samp, uv);",
+    "    }",
+    "",
+    "    float4 Frag(float2 uv : TEXCOORD0) : SV_Target",
+    "    {",
+    "        float4 c = _MainTex.Sample(sampler_MainTex, uv);",
+    "    #ifdef _KILL_NAN_ON",
+    "        c = HelperPostProcess(c);",
+    "    #endif",
+    "        return c;",
+    "    }",
+    "    ENDHLSL",
+    "}",
+  ].join("\n");
+  fs.writeFileSync(shaderPath, shaderText, "utf8");
+
+  const client = new LspTestClient();
+  try {
+    const init = await client.request("initialize", {
+      workspaceFolders: [{ uri: pathToFileURL(tmpDir).href, name: "tmp" }],
+    });
+    assert.equal(init.capabilities.workspaceSymbolProvider, true);
+    assert.equal(init.capabilities.foldingRangeProvider, true);
+    assert.equal(init.capabilities.codeActionProvider, true);
+    client.notify("initialized", {});
+
+    client.notify("textDocument/didOpen", {
+      textDocument: {
+        uri: shaderUri,
+        languageId: "shaderlab",
+        version: 1,
+        text: shaderText,
+      },
+    });
+
+    const cleanDiags = await client.waitForDiagnostics(shaderUri);
+    assert.equal(cleanDiags.length, 0);
+
+    // TEXTURE2D_SAMPLER2D -> `_MainTex.` suggests Texture2D methods
+    const mainTexDot = posOf(shaderText, "_MainTex.Sample");
+    const texComps = await client.request("textDocument/completion", {
+      textDocument: { uri: shaderUri },
+      position: { line: mainTexDot.line, character: mainTexDot.character + "_MainTex.".length },
+    });
+    assert.ok(texComps.some((i) => i.label === "Sample"));
+
+    // TEXTURE2D_PARAM -> `tex.` inside SampleHelper suggests Texture2D methods
+    const paramTexDot = posOf(shaderText, "tex.Sample");
+    const paramComps = await client.request("textDocument/completion", {
+      textDocument: { uri: shaderUri },
+      position: { line: paramTexDot.line, character: paramTexDot.character + "tex.".length },
+    });
+    assert.ok(paramComps.some((i) => i.label === "SampleLevel"));
+
+    // #pragma multi_compile keyword -> F12 from #ifdef _KILL_NAN_ON jumps to #pragma line
+    const kwUse = posOf(shaderText, "_KILL_NAN_ON", 1);
+    const kwDef = await client.request("textDocument/definition", {
+      textDocument: { uri: shaderUri },
+      position: { line: kwUse.line, character: kwUse.character + 3 },
+    });
+    const kwDecl = posOf(shaderText, "_KILL_NAN_ON", 0);
+    assert.equal(kwDef?.uri, shaderUri);
+    assert.equal(kwDef?.range.start.line, kwDecl.line);
+
+    // Workspace fallback definition: HelperPostProcess is in unopened SharedLib.hlsl without #include
+    const helperUse = posOf(shaderText, "HelperPostProcess");
+    const wsDef = await client.request("textDocument/definition", {
+      textDocument: { uri: shaderUri },
+      position: { line: helperUse.line, character: helperUse.character + 3 },
+    });
+    assert.equal(wsDef?.uri, libUri);
+
+    // workspace/symbol search finds symbols across unopened files
+    const wsSyms = await client.request("workspace/symbol", { query: "HelperPost" });
+    assert.ok(wsSyms.some((s) => s.name === "HelperPostProcess" && s.location.uri === libUri));
+
+    // foldingRange includes Shader, HLSLINCLUDE, functions, and #ifdef..#endif
+    const folds = await client.request("textDocument/foldingRange", {
+      textDocument: { uri: shaderUri },
+    });
+    assert.ok(folds.length >= 4, `expected at least 4 folding ranges, got ${folds.length}`);
+    const ifdefLine = posOf(shaderText, "#ifdef _KILL_NAN_ON").line;
+    const endifLine = posOf(shaderText, "#endif").line;
+    assert.ok(
+      folds.some((f) => f.startLine === ifdefLine && f.endLine === endifLine),
+      "foldingRange should include #ifdef..#endif block"
+    );
+
+    // Unclosed #ifdef diagnostic + quick-fix codeAction
+    client.diagnostics.delete(shaderUri);
+    client.notify("textDocument/didChange", {
+      textDocument: { uri: shaderUri, version: 2 },
+      contentChanges: [{ text: shaderText.replace("    #endif\n", "") }],
+    });
+    const ppDiags = await client.waitForDiagnostics(shaderUri);
+    const unclosedIfDiag = ppDiags.find((d) => d.message.includes("Unclosed #ifdef"));
+    assert.ok(unclosedIfDiag, "should report unclosed #ifdef directive");
+
+    const actions = await client.request("textDocument/codeAction", {
+      textDocument: { uri: shaderUri },
+      range: unclosedIfDiag.range,
+      context: { diagnostics: [unclosedIfDiag] },
+    });
+    assert.ok(
+      actions.some((a) => a.title.includes("#endif") && a.edit?.changes?.[shaderUri]?.length === 1),
+      "should provide quick-fix codeAction to insert #endif"
+    );
+  } finally {
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

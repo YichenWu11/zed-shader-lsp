@@ -18,6 +18,7 @@ const SERVER_FILES: &[(&str, &str)] = &[
     ("indexer.mjs", include_str!("../server/indexer.mjs")),
     ("package.json", include_str!("../server/package.json")),
     ("shaderlab.mjs", include_str!("../server/shaderlab.mjs")),
+    ("workspace.mjs", include_str!("../server/workspace.mjs")),
 ];
 
 const fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {

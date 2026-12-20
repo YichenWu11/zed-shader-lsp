@@ -558,7 +558,14 @@ function resolveMemberAtPosition(doc, line, wordInfo, includedDocs) {
   return null;
 }
 
-export function getDefinition(doc, position, includeResolver, symbolStore, openDocsByPath) {
+export function getDefinition(
+  doc,
+  position,
+  includeResolver,
+  symbolStore,
+  openDocsByPath,
+  workspaceIndex = null
+) {
   // 1. Go to definition on #include path
   const inc = getIncludeAtPosition(doc, position.line, position.character);
   if (inc) {
@@ -604,14 +611,17 @@ export function getDefinition(doc, position, includeResolver, symbolStore, openD
     };
   }
 
-  // 4. Go to definition on symbol (supports multiple overloads!)
-  const matches = findSymbolMatches(
+  // 4. Go to definition on symbol (supports multiple overloads + workspace fallback!)
+  let matches = findSymbolMatches(
     wordInfo.word,
     doc,
     position.line,
     symbolStore,
     openDocsByPath
   );
+  if (matches.length === 0 && workspaceIndex) {
+    matches = workspaceIndex.findDefinitionsByName(wordInfo.word, openDocsByPath);
+  }
   if (matches.length === 0) return null;
 
   const otherMatches = matches.filter(
@@ -948,7 +958,14 @@ export function getDocumentHighlights(doc, position) {
   }));
 }
 
-export function getReferences(doc, position, context, symbolStore, openDocsByPath) {
+export function getReferences(
+  doc,
+  position,
+  context,
+  symbolStore,
+  openDocsByPath,
+  workspaceIndex = null
+) {
   const codeLine = (doc.codeOnlyLines || doc.lines)[position.line] ?? "";
   const wordInfo = getWordAtPosition(codeLine, position.character);
   if (!wordInfo) return [];
@@ -983,7 +1000,7 @@ export function getReferences(doc, position, context, symbolStore, openDocsByPat
       .map((range) => ({ uri: doc.uri, range }));
   }
 
-  // Otherwise search current doc, open docs, and included docs
+  // Otherwise search current doc, open docs, included docs, and workspace shader docs
   const docsToSearch = new Map();
   docsToSearch.set(doc.uri, doc);
   for (const openDoc of openDocsByPath.values()) {
@@ -991,6 +1008,11 @@ export function getReferences(doc, position, context, symbolStore, openDocsByPat
   }
   for (const incDoc of symbolStore.collectIncludedSymbols(doc, openDocsByPath)) {
     docsToSearch.set(incDoc.uri, incDoc);
+  }
+  if (workspaceIndex) {
+    for (const wsDoc of workspaceIndex.getAllDocs(openDocsByPath)) {
+      docsToSearch.set(wsDoc.uri, wsDoc);
+    }
   }
 
   const declKeys = new Set();
@@ -1245,4 +1267,91 @@ export function getDocumentSymbols(doc) {
   }
 
   return roots;
+}
+
+export function getFoldingRanges(doc) {
+  const ranges = [];
+  const seen = new Set();
+  const addRange = (startLine, endLine, kind = "region") => {
+    if (typeof startLine !== "number" || typeof endLine !== "number") return;
+    if (endLine <= startLine) return;
+    const key = `${startLine}:${endLine}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    ranges.push({ startLine, endLine, kind });
+  };
+
+  if (doc.shaderLab) {
+    for (const sec of doc.shaderLab.sections || []) {
+      addRange(sec.startLine, sec.endLine, "region");
+    }
+    for (const block of doc.shaderLab.codeBlocks || []) {
+      addRange(block.startLine, block.endLine, "region");
+    }
+  }
+
+  for (const st of doc.structs || []) addRange(st.line, st.endLine, "region");
+  for (const cb of doc.cbuffers || []) addRange(cb.line, cb.endLine, "region");
+  for (const fn of doc.functions || []) addRange(fn.line, fn.endLine, "region");
+  for (const pp of doc.ppBlocks || []) addRange(pp.startLine, pp.endLine, "region");
+
+  ranges.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+  return ranges;
+}
+
+export function getCodeActions(doc, _range, context) {
+  const diagnostics = context?.diagnostics || [];
+  const actions = [];
+  const lastLine = Math.max(0, doc.lines.length - 1);
+  const lastCol = (doc.lines[lastLine] ?? "").length;
+
+  for (const diag of diagnostics) {
+    const code = typeof diag.code === "string" ? diag.code : "";
+    if (code.startsWith("unclosed-block:")) {
+      const endKeyword = code.slice("unclosed-block:".length);
+      if (endKeyword) {
+        const startLine = diag.range?.start?.line ?? 0;
+        const indentMatch = (doc.lines[startLine] ?? "").match(/^(\s*)/);
+        const indent = indentMatch ? indentMatch[1] : "";
+        actions.push({
+          title: `Insert missing ${endKeyword}`,
+          kind: "quickfix",
+          diagnostics: [diag],
+          isPreferred: true,
+          edit: {
+            changes: {
+              [doc.uri]: [
+                {
+                  range: makeRange(lastLine, lastCol, lastLine, lastCol),
+                  newText: `\n${indent}${endKeyword}\n`,
+                },
+              ],
+            },
+          },
+        });
+      }
+    } else if (code === "unclosed-pp:#endif") {
+      const startLine = diag.range?.start?.line ?? 0;
+      const indentMatch = (doc.lines[startLine] ?? "").match(/^(\s*)/);
+      const indent = indentMatch ? indentMatch[1] : "";
+      actions.push({
+        title: "Insert missing #endif",
+        kind: "quickfix",
+        diagnostics: [diag],
+        isPreferred: true,
+        edit: {
+          changes: {
+            [doc.uri]: [
+              {
+                range: makeRange(lastLine, lastCol, lastLine, lastCol),
+                newText: `\n${indent}#endif\n`,
+              },
+            ],
+          },
+        },
+      });
+    }
+  }
+
+  return actions;
 }
