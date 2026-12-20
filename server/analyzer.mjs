@@ -1,18 +1,27 @@
 import path from "node:path";
 import {
   BUILTIN_HOVER_MAP,
+  BUILTIN_NAMES,
+  BUILTIN_SIGNATURES,
   CompletionItemKind,
+  DocumentHighlightKind,
   ENGINE_MACROS,
   HLSL_INTRINSICS,
   HLSL_KEYWORDS,
   HLSL_SEMANTICS,
   HLSL_TYPES,
+  InsertTextFormat,
   PRAGMA_DIRECTIVES,
+  RESOURCE_METHODS,
   SHADERLAB_KEYWORDS,
+  SHADERLAB_STATE_VALUES,
   SymbolKind,
 } from "./builtins.mjs";
 import { pathToUri } from "./includes.mjs";
+import { stripTypeTemplate } from "./indexer.mjs";
 import { isInsideCodeBlock } from "./shaderlab.mjs";
+
+const VECTOR_TYPE_RE = /^(?:float|half|min16float|double|int|uint|bool)([234])$/;
 
 function isIdentChar(ch) {
   return !!ch && /[A-Za-z0-9_]/.test(ch);
@@ -36,11 +45,22 @@ export function getWordAtPosition(lineText, character) {
   };
 }
 
-function makeRange(line, startChar, endChar) {
+function makeRange(startLine, startChar, endLine, endChar) {
+  const sLine = Math.max(0, startLine);
+  const sChar = Math.max(0, startChar);
+  let eLine = Math.max(sLine, endLine);
+  let eChar = Math.max(0, endChar);
+  if (eLine === sLine && eChar < sChar) {
+    eChar = sChar;
+  }
   return {
-    start: { line, character: startChar },
-    end: { line, character: endChar },
+    start: { line: sLine, character: sChar },
+    end: { line: eLine, character: eChar },
   };
+}
+
+function getLineEndChar(doc, line) {
+  return (doc.lines[line] ?? "").length;
 }
 
 function getIncludeAtPosition(doc, line, character) {
@@ -52,6 +72,116 @@ function getIncludeAtPosition(doc, line, character) {
   return null;
 }
 
+function getPragmaEntryAtPosition(doc, line, character) {
+  const pr = doc.pragmas.find(
+    (item) =>
+      item.line === line &&
+      item.entryName &&
+      character >= item.entryStartChar &&
+      character <= item.entryEndChar
+  );
+  return pr || null;
+}
+
+function isVariableInScope(variable, line) {
+  if (variable.scopeStartLine === -1 || variable.scopeStartLine === undefined) {
+    return true;
+  }
+  const end = variable.scopeEndLine >= 0 ? variable.scopeEndLine : Number.MAX_SAFE_INTEGER;
+  return line >= variable.scopeStartLine && line <= end;
+}
+
+function getScopedVariables(doc, line, includedDocs = []) {
+  const locals = [];
+  const globals = [];
+  for (const v of doc.variables || []) {
+    if (!isVariableInScope(v, line)) continue;
+    if (v.scopeStartLine >= 0) locals.push(v);
+    else globals.push(v);
+  }
+  const includedGlobals = [];
+  for (const incDoc of includedDocs) {
+    for (const v of incDoc.variables || []) {
+      if (v.scopeStartLine === -1 || v.scopeStartLine === undefined) {
+        includedGlobals.push(v);
+      }
+    }
+  }
+  return { locals, globals, includedGlobals };
+}
+
+function findStructByName(typeName, doc, includedDocs) {
+  const clean = stripTypeTemplate(typeName);
+  if (!clean) return null;
+  for (const src of [doc, ...includedDocs]) {
+    for (const st of src.structs || []) {
+      if (st.name === clean) return { struct: st, src };
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves a dotted expression chain like `input.uv` or `a.b` at `line`,
+ * returning the base type name of the expression before the final `.`.
+ */
+function resolveMemberChainType(chainSegments, doc, line, includedDocs) {
+  if (!chainSegments || chainSegments.length === 0) return null;
+  const { locals, globals, includedGlobals } = getScopedVariables(doc, line, includedDocs);
+  const allVars = [...locals, ...globals, ...includedGlobals];
+
+  // Look up the root identifier (prefer nearest local declaration before current line)
+  const rootName = chainSegments[0];
+  let rootVar = null;
+  for (const v of allVars) {
+    if (v.name === rootName) {
+      if (!rootVar || (v.scopeStartLine >= 0 && v.line <= line)) {
+        rootVar = v;
+      }
+    }
+  }
+  let currentType = rootVar ? rootVar.baseType || stripTypeTemplate(rootVar.type) : null;
+  if (!currentType) return null;
+
+  for (let i = 1; i < chainSegments.length; i++) {
+    const structHit = findStructByName(currentType, doc, includedDocs);
+    if (!structHit) return null;
+    const field = (structHit.struct.fields || []).find((f) => f.name === chainSegments[i]);
+    if (!field) return null;
+    currentType = field.baseType || stripTypeTemplate(field.type);
+  }
+  return currentType;
+}
+
+function getMemberAccessContext(lineText, character) {
+  const before = lineText.slice(0, character);
+  const match = before.match(/([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*([A-Za-z_0-9]*)$/);
+  if (!match) return null;
+  const segments = match[1].split(/\s*\.\s*/).filter(Boolean);
+  return {
+    segments,
+    memberPrefix: match[2] || "",
+  };
+}
+
+function getVectorSwizzles(dim) {
+  const compXYZW = ["x", "y", "z", "w"].slice(0, dim);
+  const compRGBA = ["r", "g", "b", "a"].slice(0, dim);
+  const items = [];
+  for (const c of compXYZW) items.push([c, "Vector component"]);
+  for (const c of compRGBA) items.push([c, "Color channel component"]);
+  if (dim >= 2) {
+    items.push(["xy", "2-component swizzle"], ["rg", "2-component color swizzle"]);
+  }
+  if (dim >= 3) {
+    items.push(["xyz", "3-component swizzle"], ["rgb", "3-component color swizzle"]);
+  }
+  if (dim === 4) {
+    items.push(["xyzw", "4-component swizzle"], ["rgba", "4-component color swizzle"]);
+  }
+  return items;
+}
+
 export function getCompletions(doc, position, includeResolver, symbolStore, openDocsByPath) {
   const lineText = doc.lines[position.line] ?? "";
   const before = lineText.slice(0, position.character);
@@ -60,14 +190,31 @@ export function getCompletions(doc, position, includeResolver, symbolStore, open
   const incMatch = before.match(/^\s*#\s*include\s*[<"]([^>"]*)$/);
   if (incMatch) {
     const entries = includeResolver.suggestIncludeEntries(incMatch[1], doc.filePath);
-    return entries.map((entry) => ({
+    return entries.map((entry, idx) => ({
       label: entry.label,
       kind: entry.isDir ? CompletionItemKind.Folder : CompletionItemKind.File,
       insertText: entry.label,
+      sortText: `${entry.isDir ? "0" : "1"}_${String(idx).padStart(4, "0")}`,
     }));
   }
 
-  // 2. After #pragma
+  // 2. After #pragma vertex|fragment|kernel <funcName>
+  const pragmaEntryMatch = before.match(
+    /^\s*#\s*pragma\s+(?:vertex|fragment|geometry|hull|domain|kernel)\s+([A-Za-z_0-9]*)$/
+  );
+  if (pragmaEntryMatch) {
+    const prefix = pragmaEntryMatch[1].toLowerCase();
+    return (doc.functions || [])
+      .filter((fn) => fn.name.toLowerCase().startsWith(prefix))
+      .map((fn) => ({
+        label: fn.name,
+        kind: CompletionItemKind.Function,
+        detail: fn.signature,
+        sortText: `0_${fn.name}`,
+      }));
+  }
+
+  // 3. After #pragma <directive>
   const pragmaMatch = before.match(/^\s*#\s*pragma\s+([A-Za-z_0-9]*)$/);
   if (pragmaMatch) {
     const prefix = pragmaMatch[1].toLowerCase();
@@ -81,9 +228,124 @@ export function getCompletions(doc, position, includeResolver, symbolStore, open
     }));
   }
 
+  const inCode = isInsideCodeBlock(doc.shaderLab, position.line);
+
+  // 4. ShaderLab outside HLSLPROGRAM/CGPROGRAM
+  if (doc.shaderLab && !inCode) {
+    // 4a. Render state values (e.g. `Cull Ba...`, `ZWrite O...`, `Blend Src...`)
+    const stateMatch = before.match(
+      /^\s*(Cull|ZWrite|ZTest|Blend|BlendOp|ColorMask|AlphaToMask)\s+([A-Za-z0-9_ ]*)$/
+    );
+    if (stateMatch) {
+      const stateKey = stateMatch[1];
+      const valPrefix = stateMatch[2].trim().toLowerCase();
+      const candidates = SHADERLAB_STATE_VALUES[stateKey] || [];
+      return candidates
+        .filter(([val]) => val.toLowerCase().startsWith(valPrefix))
+        .map(([val, desc], idx) => ({
+          label: val,
+          kind: CompletionItemKind.Constant,
+          detail: `ShaderLab ${stateKey}`,
+          documentation: desc,
+          sortText: `0_${String(idx).padStart(2, "0")}`,
+        }));
+    }
+
+    const wordMatch = before.match(/([A-Za-z_]\w*)$/);
+    const prefix = wordMatch ? wordMatch[1].toLowerCase() : "";
+    const items = [];
+    for (const [kw, desc] of SHADERLAB_KEYWORDS) {
+      if (prefix && !kw.toLowerCase().startsWith(prefix)) continue;
+      items.push({
+        label: kw,
+        kind: CompletionItemKind.Keyword,
+        detail: "ShaderLab",
+        documentation: desc,
+        sortText: `1_${kw}`,
+      });
+    }
+    if (!prefix || "hlslprogram".startsWith(prefix)) {
+      items.push({
+        label: "HLSLPROGRAM ... ENDHLSL",
+        kind: CompletionItemKind.Snippet,
+        detail: "ShaderLab HLSL block snippet",
+        insertText: "HLSLPROGRAM\n#pragma vertex ${1:vert}\n#pragma fragment ${2:frag}\n\n$0\nENDHLSL",
+        insertTextFormat: InsertTextFormat.Snippet,
+        sortText: "0_HLSLPROGRAM",
+      });
+    }
+    return items.slice(0, 100);
+  }
+
+  const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+
+  // 5. Member access completion: `var.` or `a.b.`
+  const memberCtx = getMemberAccessContext(lineText, position.character);
+  if (memberCtx) {
+    const ownerType = resolveMemberChainType(
+      memberCtx.segments,
+      doc,
+      position.line,
+      includedDocs
+    );
+    if (!ownerType) return [];
+    const prefix = memberCtx.memberPrefix.toLowerCase();
+    const memberItems = [];
+
+    // 5a. Struct fields
+    const structHit = findStructByName(ownerType, doc, includedDocs);
+    if (structHit) {
+      for (const field of structHit.struct.fields || []) {
+        if (prefix && !field.name.toLowerCase().startsWith(prefix)) continue;
+        memberItems.push({
+          label: field.name,
+          kind: CompletionItemKind.Field,
+          detail: field.signature,
+          documentation: field.semantic ? `Semantic: \`${field.semantic}\`` : undefined,
+          sortText: `0_${field.name}`,
+        });
+      }
+      return memberItems;
+    }
+
+    // 5b. HLSL resource methods (Texture2D.Sample, StructuredBuffer.GetDimensions, etc.)
+    const methods = RESOURCE_METHODS[ownerType];
+    if (methods) {
+      for (const [name, sig, desc] of methods) {
+        if (prefix && !name.toLowerCase().startsWith(prefix)) continue;
+        memberItems.push({
+          label: name,
+          kind: CompletionItemKind.Method,
+          detail: sig,
+          documentation: desc,
+          sortText: `0_${name}`,
+        });
+      }
+      return memberItems;
+    }
+
+    // 5c. Vector swizzles
+    const vecMatch = ownerType.match(VECTOR_TYPE_RE);
+    if (vecMatch) {
+      const dim = Number(vecMatch[1]);
+      for (const [swz, desc] of getVectorSwizzles(dim)) {
+        if (prefix && !swz.startsWith(prefix)) continue;
+        memberItems.push({
+          label: swz,
+          kind: CompletionItemKind.Field,
+          detail: `${ownerType}.${swz}`,
+          documentation: desc,
+          sortText: `0_${swz.length}_${swz}`,
+        });
+      }
+      return memberItems;
+    }
+    return [];
+  }
+
+  // 6. Standard HLSL identifier completion (ranked with sortText)
   const wordMatch = before.match(/([A-Za-z_]\w*)$/);
   const prefix = wordMatch ? wordMatch[1].toLowerCase() : "";
-  const inCode = isInsideCodeBlock(doc.shaderLab, position.line);
 
   const items = [];
   const seen = new Set();
@@ -95,67 +357,93 @@ export function getCompletions(doc, position, includeResolver, symbolStore, open
     items.push(item);
   };
 
-  if (doc.shaderLab && !inCode) {
-    for (const [kw, desc] of SHADERLAB_KEYWORDS) {
-      push({
-        label: kw,
-        kind: CompletionItemKind.Keyword,
-        detail: "ShaderLab",
-        documentation: desc,
-      });
-    }
-    return items.slice(0, 100);
+  // 6a. Local variables & function parameters (highest priority)
+  const { locals, globals } = getScopedVariables(doc, position.line, []);
+  for (const v of locals) {
+    push({
+      label: v.name,
+      kind: CompletionItemKind.Variable,
+      detail: `${v.signature} (${v.isParam ? "param" : "local"})`,
+      sortText: `0_${v.name}`,
+    });
+  }
+  for (const v of globals) {
+    push({
+      label: v.name,
+      kind: CompletionItemKind.Variable,
+      detail: `${v.signature} (local)`,
+      sortText: `1_${v.name}`,
+    });
   }
 
-  // 3. Project symbols (current file + recursively resolved #includes)
-  const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+  // 6b. Project symbols (current file first, then recursively resolved #includes)
   for (const source of [doc, ...includedDocs]) {
-    const tag = source.uri === doc.uri ? "local" : path.basename(source.filePath);
-    for (const fn of source.functions) {
+    const isLocal = source.uri === doc.uri;
+    const tag = isLocal ? "local" : path.basename(source.filePath);
+    const rank = isLocal ? "1" : "2";
+    for (const fn of source.functions || []) {
       push({
         label: fn.name,
         kind: CompletionItemKind.Function,
         detail: `${fn.signature} (${tag})`,
+        sortText: `${rank}_${fn.name}`,
       });
     }
-    for (const st of source.structs) {
+    for (const st of source.structs || []) {
       push({
         label: st.name,
         kind: CompletionItemKind.Struct,
         detail: `${st.signature} (${tag})`,
+        sortText: `${rank}_${st.name}`,
       });
     }
-    for (const cb of source.cbuffers) {
+    for (const cb of source.cbuffers || []) {
       push({
         label: cb.name,
         kind: CompletionItemKind.Module,
         detail: `${cb.signature} (${tag})`,
+        sortText: `${rank}_${cb.name}`,
       });
     }
-    for (const mac of source.macros) {
+    for (const mac of source.macros || []) {
       push({
         label: mac.name,
         kind: CompletionItemKind.Constant,
         detail: `${mac.signature} (${tag})`,
+        sortText: `${rank}_${mac.name}`,
       });
     }
-    for (const prop of source.properties) {
+    for (const prop of source.properties || []) {
       push({
         label: prop.name,
         kind: CompletionItemKind.Property,
         detail: `ShaderLab Property (${prop.propType})`,
         documentation: `${prop.displayName} = ${prop.defaultValue}`,
+        sortText: `1_${prop.name}`,
       });
+    }
+    if (!isLocal) {
+      for (const v of source.variables || []) {
+        if (v.scopeStartLine === -1 || v.scopeStartLine === undefined) {
+          push({
+            label: v.name,
+            kind: CompletionItemKind.Variable,
+            detail: `${v.signature} (${tag})`,
+            sortText: `2_${v.name}`,
+          });
+        }
+      }
     }
   }
 
-  // 4. Built-in HLSL / Engine macros / semantics
-  for (const [name, desc] of HLSL_TYPES) {
+  // 6c. Engine macros & HLSL builtins
+  for (const [name, sig, desc] of ENGINE_MACROS) {
     push({
       label: name,
-      kind: CompletionItemKind.TypeParameter,
-      detail: "HLSL type",
+      kind: CompletionItemKind.Constant,
+      detail: sig,
       documentation: desc,
+      sortText: `3_${name}`,
     });
   }
   for (const [name, sig, desc] of HLSL_INTRINSICS) {
@@ -164,14 +452,16 @@ export function getCompletions(doc, position, includeResolver, symbolStore, open
       kind: CompletionItemKind.Function,
       detail: sig,
       documentation: desc,
+      sortText: `4_${name}`,
     });
   }
-  for (const [name, sig, desc] of ENGINE_MACROS) {
+  for (const [name, desc] of HLSL_TYPES) {
     push({
       label: name,
-      kind: CompletionItemKind.Constant,
-      detail: sig,
+      kind: CompletionItemKind.TypeParameter,
+      detail: "HLSL type",
       documentation: desc,
+      sortText: `4_${name}`,
     });
   }
   for (const [name, desc] of HLSL_SEMANTICS) {
@@ -180,6 +470,7 @@ export function getCompletions(doc, position, includeResolver, symbolStore, open
       kind: CompletionItemKind.Constant,
       detail: "HLSL semantic",
       documentation: desc,
+      sortText: `5_${name}`,
     });
   }
   for (const kw of HLSL_KEYWORDS) {
@@ -187,33 +478,84 @@ export function getCompletions(doc, position, includeResolver, symbolStore, open
       label: kw,
       kind: CompletionItemKind.Keyword,
       detail: "HLSL keyword",
+      sortText: `6_${kw}`,
     });
   }
 
-  return items.slice(0, 120);
+  // Useful HLSL block snippets
+  if (!prefix || "cbuffer_start".startsWith(prefix)) {
+    push({
+      label: "CBUFFER_START ... CBUFFER_END",
+      kind: CompletionItemKind.Snippet,
+      detail: "Unity SRP Batcher constant buffer snippet",
+      insertText: "CBUFFER_START(${1:UnityPerMaterial})\n    $0\nCBUFFER_END",
+      insertTextFormat: InsertTextFormat.Snippet,
+      sortText: "6_CBUFFER_START",
+    });
+  }
+
+  return items.slice(0, 150);
 }
 
-function findSymbolMatches(name, doc, symbolStore, openDocsByPath) {
+function findSymbolMatches(name, doc, line, symbolStore, openDocsByPath) {
   const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
   const sources = [doc, ...includedDocs];
   const matches = [];
 
+  // 1. Local variables / parameters in current function scope first
+  for (const v of doc.variables || []) {
+    if (v.name === name && v.scopeStartLine >= 0 && isVariableInScope(v, line)) {
+      matches.push({ sym: v, src: doc, kind: "variable" });
+    }
+  }
+
+  // 2. Top-level symbols across current file and included files
   for (const src of sources) {
-    for (const list of [
-      src.functions,
-      src.structs,
-      src.cbuffers,
-      src.macros,
-      src.properties,
+    for (const [kind, list] of [
+      ["function", src.functions || []],
+      ["struct", src.structs || []],
+      ["cbuffer", src.cbuffers || []],
+      ["macro", src.macros || []],
+      ["property", src.properties || []],
+      ["variable", (src.variables || []).filter((v) => v.scopeStartLine === -1 || v.scopeStartLine === undefined)],
     ]) {
       for (const sym of list) {
         if (sym.name === name) {
-          matches.push({ sym, src });
+          matches.push({ sym, src, kind });
         }
       }
     }
   }
   return matches;
+}
+
+function resolveMemberAtPosition(doc, line, wordInfo, includedDocs) {
+  const lineText = doc.lines[line] ?? "";
+  const beforeWord = lineText.slice(0, wordInfo.start);
+  const chainMatch = beforeWord.match(/([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*$/);
+  if (!chainMatch) return null;
+
+  const segments = chainMatch[1].split(/\s*\.\s*/).filter(Boolean);
+  const ownerType = resolveMemberChainType(segments, doc, line, includedDocs);
+  if (!ownerType) return null;
+
+  const structHit = findStructByName(ownerType, doc, includedDocs);
+  if (structHit) {
+    const field = (structHit.struct.fields || []).find((f) => f.name === wordInfo.word);
+    if (field) {
+      return { kind: "field", field, struct: structHit.struct, src: structHit.src };
+    }
+  }
+
+  const methods = RESOURCE_METHODS[ownerType];
+  if (methods) {
+    const method = methods.find(([mName]) => mName === wordInfo.word);
+    if (method) {
+      return { kind: "resourceMethod", ownerType, method };
+    }
+  }
+
+  return null;
 }
 
 export function getDefinition(doc, position, includeResolver, symbolStore, openDocsByPath) {
@@ -228,24 +570,69 @@ export function getDefinition(doc, position, includeResolver, symbolStore, openD
     };
   }
 
-  // 2. Go to definition on symbol
+  // 2. Go to definition on #pragma vertex/fragment/kernel entry point name
+  const pragmaEntry = getPragmaEntryAtPosition(doc, position.line, position.character);
+  if (pragmaEntry) {
+    const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+    const fnMatches = [];
+    for (const src of [doc, ...includedDocs]) {
+      for (const fn of src.functions || []) {
+        if (fn.name === pragmaEntry.entryName) {
+          fnMatches.push({
+            uri: fn.uri,
+            range: makeRange(fn.line, fn.startChar, fn.line, fn.endChar),
+          });
+        }
+      }
+    }
+    if (fnMatches.length === 1) return fnMatches[0];
+    if (fnMatches.length > 1) return fnMatches;
+  }
+
+  // 3. Go to definition on member access `var.field`
   const lineText = doc.lines[position.line] ?? "";
   const wordInfo = getWordAtPosition(lineText, position.character);
   if (!wordInfo) return null;
 
-  const matches = findSymbolMatches(wordInfo.word, doc, symbolStore, openDocsByPath);
+  const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+  const memberHit = resolveMemberAtPosition(doc, position.line, wordInfo, includedDocs);
+  if (memberHit && memberHit.kind === "field") {
+    const f = memberHit.field;
+    return {
+      uri: f.uri,
+      range: makeRange(f.line, f.startChar, f.line, f.endChar),
+    };
+  }
+
+  // 4. Go to definition on symbol (supports multiple overloads!)
+  const matches = findSymbolMatches(
+    wordInfo.word,
+    doc,
+    position.line,
+    symbolStore,
+    openDocsByPath
+  );
   if (matches.length === 0) return null;
 
-  // Prefer definitions other than the exact identifier under cursor if multiple exist
-  const preferred =
-    matches.find(
-      ({ sym }) =>
-        sym.uri !== doc.uri ||
-        sym.line !== position.line ||
-        position.character < sym.startChar ||
-        position.character > sym.endChar
-    ) || matches[0];
+  const otherMatches = matches.filter(
+    ({ sym }) =>
+      sym.uri !== doc.uri ||
+      sym.line !== position.line ||
+      position.character < sym.startChar ||
+      position.character > sym.endChar
+  );
+  const candidates = otherMatches.length > 0 ? otherMatches : matches;
 
+  // If all top candidates are function overloads of the same name, return all of them
+  const fnCandidates = candidates.filter((m) => m.kind === "function");
+  if (fnCandidates.length > 1 && candidates[0].kind === "function") {
+    return fnCandidates.map(({ sym }) => ({
+      uri: sym.uri,
+      range: makeRange(sym.line, sym.startChar, sym.line, sym.endChar),
+    }));
+  }
+
+  const preferred = candidates[0];
   return {
     uri: preferred.sym.uri,
     range: makeRange(
@@ -271,29 +658,82 @@ export function getHover(doc, position, includeResolver, symbolStore, openDocsBy
     };
   }
 
-  // 2. Hover on symbol
   const lineText = doc.lines[position.line] ?? "";
   const wordInfo = getWordAtPosition(lineText, position.character);
   if (!wordInfo) return null;
 
-  const matches = findSymbolMatches(wordInfo.word, doc, symbolStore, openDocsByPath);
+  const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+
+  // 2. Hover on member access `var.field` or `tex.Sample`
+  const memberHit = resolveMemberAtPosition(doc, position.line, wordInfo, includedDocs);
+  if (memberHit) {
+    if (memberHit.kind === "field") {
+      const origin =
+        memberHit.src.uri === doc.uri ? "current file" : path.basename(memberHit.src.filePath);
+      const md = `\`\`\`hlsl\n${memberHit.field.signature}\n\`\`\`\n\n*Field of \`struct ${memberHit.struct.name}\` in \`${origin}\` (line ${memberHit.field.line + 1})*`;
+      return {
+        contents: { kind: "markdown", value: md },
+        range: makeRange(position.line, wordInfo.start, position.line, wordInfo.end),
+      };
+    }
+    if (memberHit.kind === "resourceMethod") {
+      const [, sig, desc] = memberHit.method;
+      const md = `\`\`\`hlsl\n${memberHit.ownerType}.${sig}\n\`\`\`\n\n${desc}`;
+      return {
+        contents: { kind: "markdown", value: md },
+        range: makeRange(position.line, wordInfo.start, position.line, wordInfo.end),
+      };
+    }
+  }
+
+  // 3. Hover on project / local symbols
+  const matches = findSymbolMatches(
+    wordInfo.word,
+    doc,
+    position.line,
+    symbolStore,
+    openDocsByPath
+  );
   if (matches.length > 0) {
-    const { sym, src } = matches[0];
+    const primary = matches[0];
+    const { sym, src, kind } = primary;
     const origin =
       src.uri === doc.uri ? "current file" : path.basename(src.filePath);
     let md;
-    if (sym.propType) {
+
+    if (kind === "property") {
       md = `**ShaderLab Property** (${origin})\n\n\`\`\`hlsl\n${sym.name} ("${sym.displayName}", ${sym.propType}) = ${sym.defaultValue}\n\`\`\``;
+    } else if (kind === "struct" && sym.fields && sym.fields.length > 0) {
+      const previewFields = sym.fields
+        .slice(0, 12)
+        .map((f) => `    ${f.signature};`)
+        .join("\n");
+      const ellipsis = sym.fields.length > 12 ? `\n    // ... (${sym.fields.length - 12} more)` : "";
+      md = `\`\`\`hlsl\nstruct ${sym.name} {\n${previewFields}${ellipsis}\n};\n\`\`\`\n\n*Defined in \`${origin}\` (line ${sym.line + 1})*`;
+    } else if (kind === "function") {
+      const fnMatches = matches.filter((m) => m.kind === "function").slice(0, 4);
+      const sigBlock = fnMatches.map((m) => m.sym.signature).join("\n");
+      const extraNote =
+        fnMatches.length > 1 ? ` (${fnMatches.length} overloads)` : "";
+      md = `\`\`\`hlsl\n${sigBlock}\n\`\`\`\n\n*Defined in \`${origin}\` (line ${sym.line + 1})${extraNote}*`;
+    } else if (kind === "variable") {
+      const scopeLabel = sym.isParam
+        ? "Parameter"
+        : sym.scopeStartLine >= 0
+          ? "Local variable"
+          : "Variable";
+      md = `\`\`\`hlsl\n${sym.signature}\n\`\`\`\n\n*${scopeLabel} in \`${origin}\` (line ${sym.line + 1})*`;
     } else {
       md = `\`\`\`hlsl\n${sym.signature}\n\`\`\`\n\n*Defined in \`${origin}\` (line ${sym.line + 1})*`;
     }
+
     return {
       contents: { kind: "markdown", value: md },
       range: makeRange(position.line, wordInfo.start, position.line, wordInfo.end),
     };
   }
 
-  // 3. Built-in hover docs
+  // 4. Built-in hover docs
   const builtin = BUILTIN_HOVER_MAP.get(wordInfo.word);
   if (builtin) {
     return {
@@ -305,64 +745,504 @@ export function getHover(doc, position, includeResolver, symbolStore, openDocsBy
   return null;
 }
 
-export function getDocumentSymbols(doc) {
-  const symbols = [];
+/**
+ * Finds the enclosing function call `(calleeName, activeParameter, ownerChain)`
+ * at `position`, scanning backwards across up to 15 lines.
+ */
+function findCallContext(doc, position) {
+  const codeLines = doc.codeOnlyLines || doc.lines;
+  const startLine = Math.max(0, position.line - 15);
+  let depthParen = 0;
+  let depthBracket = 0;
+  let commaCount = 0;
 
-  if (doc.shaderLab) {
-    for (const sec of doc.shaderLab.sections) {
-      const endLine = Math.max(sec.startLine, sec.endLine);
-      symbols.push({
+  for (let l = position.line; l >= startLine; l--) {
+    const lineStr = codeLines[l] ?? "";
+    const endCol = l === position.line ? Math.min(position.character, lineStr.length) : lineStr.length;
+    for (let c = endCol - 1; c >= 0; c--) {
+      const ch = lineStr[c];
+      if (ch === ")") depthParen++;
+      else if (ch === "]") depthBracket++;
+      else if (ch === "[") depthBracket = Math.max(0, depthBracket - 1);
+      else if (ch === "(") {
+        if (depthParen === 0) {
+          const beforeParen = lineStr.slice(0, c);
+          const memberCall = beforeParen.match(
+            /([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*([A-Za-z_]\w*)\s*$/
+          );
+          if (memberCall) {
+            return {
+              callee: memberCall[2],
+              ownerSegments: memberCall[1].split(/\s*\.\s*/).filter(Boolean),
+              activeParameter: commaCount,
+            };
+          }
+          const directCall = beforeParen.match(/([A-Za-z_]\w*)\s*$/);
+          if (!directCall) return null;
+          const callee = directCall[1];
+          if (callee === "if" || callee === "for" || callee === "while" || callee === "switch") {
+            return null;
+          }
+          return {
+            callee,
+            ownerSegments: null,
+            activeParameter: commaCount,
+          };
+        }
+        depthParen--;
+      } else if (ch === "," && depthParen === 0 && depthBracket === 0) {
+        commaCount++;
+      } else if (ch === ";" && depthParen === 0) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function splitParamLabels(rawParams) {
+  if (!rawParams || !rawParams.trim()) return [];
+  const parts = [];
+  let depthAngle = 0;
+  let depthParen = 0;
+  let start = 0;
+  for (let i = 0; i < rawParams.length; i++) {
+    const ch = rawParams[i];
+    if (ch === "<") depthAngle++;
+    else if (ch === ">") depthAngle = Math.max(0, depthAngle - 1);
+    else if (ch === "(") depthParen++;
+    else if (ch === ")") depthParen = Math.max(0, depthParen - 1);
+    else if (ch === "," && depthAngle === 0 && depthParen === 0) {
+      const seg = rawParams.slice(start, i).trim();
+      if (seg) parts.push(seg);
+      start = i + 1;
+    }
+  }
+  const tail = rawParams.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+export function getSignatureHelp(doc, position, symbolStore, openDocsByPath) {
+  const ctx = findCallContext(doc, position);
+  if (!ctx) return null;
+
+  const includedDocs = symbolStore.collectIncludedSymbols(doc, openDocsByPath);
+  const signatures = [];
+
+  // 1. Resource method call e.g. `tex.Sample(`
+  if (ctx.ownerSegments) {
+    const ownerType = resolveMemberChainType(
+      ctx.ownerSegments,
+      doc,
+      position.line,
+      includedDocs
+    );
+    const methods = ownerType ? RESOURCE_METHODS[ownerType] : null;
+    if (methods) {
+      for (const [name, sig, desc] of methods) {
+        if (name !== ctx.callee) continue;
+        const lp = sig.indexOf("(");
+        const rp = sig.lastIndexOf(")");
+        const params = lp >= 0 && rp > lp ? splitParamLabels(sig.slice(lp + 1, rp)) : [];
+        signatures.push({
+          label: `${ownerType}.${sig}`,
+          documentation: desc,
+          parameters: params.map((p) => ({ label: p })),
+        });
+      }
+    }
+  } else {
+    // 2. Project & included functions (supports overloads)
+    for (const src of [doc, ...includedDocs]) {
+      const origin = src.uri === doc.uri ? "current file" : path.basename(src.filePath);
+      for (const fn of src.functions || []) {
+        if (fn.name !== ctx.callee) continue;
+        const params = splitParamLabels(fn.params);
+        signatures.push({
+          label: fn.signature,
+          documentation: `Defined in ${origin} (line ${fn.line + 1})`,
+          parameters: params.map((p) => ({ label: p })),
+        });
+      }
+      // Function-like macros: `#define FOO(a, b) ...`
+      for (const mac of src.macros || []) {
+        if (mac.name !== ctx.callee || !mac.params) continue;
+        const inner = mac.params.slice(1, -1);
+        const params = splitParamLabels(inner);
+        signatures.push({
+          label: `${mac.name}${mac.params}`,
+          documentation: mac.signature,
+          parameters: params.map((p) => ({ label: p })),
+        });
+      }
+    }
+
+    // 3. Built-in HLSL intrinsics & engine macros
+    const builtinSig = BUILTIN_SIGNATURES.get(ctx.callee);
+    if (builtinSig) {
+      signatures.push({
+        label: builtinSig.label,
+        documentation: builtinSig.documentation,
+        parameters: builtinSig.params.map((p) => ({ label: p })),
+      });
+    }
+  }
+
+  if (signatures.length === 0) return null;
+
+  // Prefer the first overload with enough parameters for activeParameter
+  let activeSignature = 0;
+  for (let i = 0; i < signatures.length; i++) {
+    if (signatures[i].parameters.length > ctx.activeParameter) {
+      activeSignature = i;
+      break;
+    }
+  }
+
+  const chosen = signatures[activeSignature];
+  const activeParameter =
+    chosen.parameters.length > 0
+      ? Math.min(ctx.activeParameter, chosen.parameters.length - 1)
+      : 0;
+
+  return {
+    signatures,
+    activeSignature,
+    activeParameter,
+  };
+}
+
+function findWordOccurrencesInDoc(doc, word, scopeStartLine = 0, scopeEndLine = Number.MAX_SAFE_INTEGER) {
+  const codeLines = doc.codeOnlyLines || doc.lines;
+  const ranges = [];
+  const start = Math.max(0, scopeStartLine);
+  const end = Math.min(codeLines.length - 1, scopeEndLine);
+  const wordLen = word.length;
+
+  for (let line = start; line <= end; line++) {
+    const text = codeLines[line];
+    if (!text) continue;
+    let idx = text.indexOf(word);
+    while (idx !== -1) {
+      const prev = idx > 0 ? text[idx - 1] : "";
+      const next = idx + wordLen < text.length ? text[idx + wordLen] : "";
+      if (!isIdentChar(prev) && !isIdentChar(next)) {
+        ranges.push(makeRange(line, idx, line, idx + wordLen));
+      }
+      idx = text.indexOf(word, idx + wordLen);
+    }
+  }
+  return ranges;
+}
+
+export function getDocumentHighlights(doc, position) {
+  const codeLine = (doc.codeOnlyLines || doc.lines)[position.line] ?? "";
+  const wordInfo = getWordAtPosition(codeLine, position.character);
+  if (!wordInfo) return [];
+
+  const ranges = findWordOccurrencesInDoc(doc, wordInfo.word);
+  return ranges.map((range) => ({
+    range,
+    kind: DocumentHighlightKind.Text,
+  }));
+}
+
+export function getReferences(doc, position, context, symbolStore, openDocsByPath) {
+  const codeLine = (doc.codeOnlyLines || doc.lines)[position.line] ?? "";
+  const wordInfo = getWordAtPosition(codeLine, position.character);
+  if (!wordInfo) return [];
+
+  const includeDeclaration = context?.includeDeclaration !== false;
+  const matches = findSymbolMatches(
+    wordInfo.word,
+    doc,
+    position.line,
+    symbolStore,
+    openDocsByPath
+  );
+
+  // If the symbol is a function-local variable or param, restrict references to that function
+  const localMatch = matches.find(
+    (m) => m.kind === "variable" && m.src.uri === doc.uri && m.sym.scopeStartLine >= 0
+  );
+  if (localMatch) {
+    const ranges = findWordOccurrencesInDoc(
+      doc,
+      wordInfo.word,
+      localMatch.sym.scopeStartLine,
+      localMatch.sym.scopeEndLine >= 0 ? localMatch.sym.scopeEndLine : doc.lines.length - 1
+    );
+    return ranges
+      .filter(
+        (r) =>
+          includeDeclaration ||
+          r.start.line !== localMatch.sym.line ||
+          r.start.character !== localMatch.sym.startChar
+      )
+      .map((range) => ({ uri: doc.uri, range }));
+  }
+
+  // Otherwise search current doc, open docs, and included docs
+  const docsToSearch = new Map();
+  docsToSearch.set(doc.uri, doc);
+  for (const openDoc of openDocsByPath.values()) {
+    docsToSearch.set(openDoc.uri, openDoc);
+  }
+  for (const incDoc of symbolStore.collectIncludedSymbols(doc, openDocsByPath)) {
+    docsToSearch.set(incDoc.uri, incDoc);
+  }
+
+  const declKeys = new Set();
+  if (!includeDeclaration) {
+    for (const { sym } of matches) {
+      declKeys.add(`${sym.uri}:${sym.line}:${sym.startChar}`);
+    }
+  }
+
+  const locations = [];
+  for (const targetDoc of docsToSearch.values()) {
+    const ranges = findWordOccurrencesInDoc(targetDoc, wordInfo.word);
+    for (const range of ranges) {
+      if (!includeDeclaration) {
+        const key = `${targetDoc.uri}:${range.start.line}:${range.start.character}`;
+        if (declKeys.has(key)) continue;
+      }
+      locations.push({ uri: targetDoc.uri, range });
+    }
+  }
+  return locations;
+}
+
+export function prepareRename(doc, position, symbolStore, openDocsByPath) {
+  const codeLine = (doc.codeOnlyLines || doc.lines)[position.line] ?? "";
+  const wordInfo = getWordAtPosition(codeLine, position.character);
+  if (!wordInfo) return null;
+  if (BUILTIN_NAMES.has(wordInfo.word)) return null;
+
+  const matches = findSymbolMatches(
+    wordInfo.word,
+    doc,
+    position.line,
+    symbolStore,
+    openDocsByPath
+  );
+  if (matches.length === 0) return null;
+
+  return {
+    range: makeRange(position.line, wordInfo.start, position.line, wordInfo.end),
+    placeholder: wordInfo.word,
+  };
+}
+
+export function getRenameEdits(doc, position, newName, symbolStore, openDocsByPath) {
+  if (!newName || !/^[A-Za-z_]\w*$/.test(newName)) return null;
+  const prep = prepareRename(doc, position, symbolStore, openDocsByPath);
+  if (!prep) return null;
+
+  const oldName = prep.placeholder;
+  const matches = findSymbolMatches(
+    oldName,
+    doc,
+    position.line,
+    symbolStore,
+    openDocsByPath
+  );
+
+  // Scoped rename for function-local variables & parameters
+  const localMatch = matches.find(
+    (m) => m.kind === "variable" && m.src.uri === doc.uri && m.sym.scopeStartLine >= 0
+  );
+  if (localMatch) {
+    const ranges = findWordOccurrencesInDoc(
+      doc,
+      oldName,
+      localMatch.sym.scopeStartLine,
+      localMatch.sym.scopeEndLine >= 0 ? localMatch.sym.scopeEndLine : doc.lines.length - 1
+    );
+    return {
+      changes: {
+        [doc.uri]: ranges.map((range) => ({ range, newText: newName })),
+      },
+    };
+  }
+
+  // Top-level symbol: rename across current doc + open docs (never silently rewrite external package caches)
+  const changes = {};
+  const docsToEdit = new Map();
+  docsToEdit.set(doc.uri, doc);
+  for (const openDoc of openDocsByPath.values()) {
+    docsToEdit.set(openDoc.uri, openDoc);
+  }
+
+  for (const targetDoc of docsToEdit.values()) {
+    const ranges = findWordOccurrencesInDoc(targetDoc, oldName);
+    if (ranges.length > 0) {
+      changes[targetDoc.uri] = ranges.map((range) => ({ range, newText: newName }));
+    }
+  }
+
+  return Object.keys(changes).length > 0 ? { changes } : null;
+}
+
+function buildCodeSymbols(doc) {
+  const items = [];
+
+  for (const st of doc.structs || []) {
+    const endLine = Math.max(st.line, st.endLine ?? st.line);
+    const children = (st.fields || []).map((f) => ({
+      name: f.name,
+      detail: f.type + (f.semantic ? ` : ${f.semantic}` : ""),
+      kind: SymbolKind.Field,
+      range: makeRange(f.line, f.startChar, f.line, f.endChar),
+      selectionRange: makeRange(f.line, f.startChar, f.line, f.endChar),
+    }));
+    items.push({
+      line: st.line,
+      symbol: {
+        name: st.name,
+        kind: SymbolKind.Struct,
+        range: makeRange(st.line, 0, endLine, getLineEndChar(doc, endLine)),
+        selectionRange: makeRange(st.line, st.startChar, st.line, st.endChar),
+        children: children.length > 0 ? children : undefined,
+      },
+    });
+  }
+
+  for (const cb of doc.cbuffers || []) {
+    const endLine = Math.max(cb.line, cb.endLine ?? cb.line);
+    const children = (cb.fields || []).map((f) => ({
+      name: f.name,
+      detail: f.type,
+      kind: SymbolKind.Field,
+      range: makeRange(f.line, f.startChar, f.line, f.endChar),
+      selectionRange: makeRange(f.line, f.startChar, f.line, f.endChar),
+    }));
+    items.push({
+      line: cb.line,
+      symbol: {
+        name: cb.name,
+        kind: SymbolKind.Module,
+        range: makeRange(cb.line, 0, endLine, getLineEndChar(doc, endLine)),
+        selectionRange: makeRange(cb.line, cb.startChar, cb.line, cb.endChar),
+        children: children.length > 0 ? children : undefined,
+      },
+    });
+  }
+
+  for (const fn of doc.functions || []) {
+    const endLine = Math.max(fn.line, fn.endLine ?? fn.line);
+    items.push({
+      line: fn.line,
+      symbol: {
+        name: fn.name,
+        detail: `(${fn.params}) -> ${fn.returnType}`,
+        kind: SymbolKind.Function,
+        range: makeRange(fn.line, 0, endLine, getLineEndChar(doc, endLine)),
+        selectionRange: makeRange(fn.line, fn.startChar, fn.line, fn.endChar),
+      },
+    });
+  }
+
+  for (const mac of doc.macros || []) {
+    const endLine = Math.max(mac.line, mac.endLine ?? mac.line);
+    items.push({
+      line: mac.line,
+      symbol: {
+        name: mac.name,
+        detail: mac.params || mac.body,
+        kind: SymbolKind.Constant,
+        range: makeRange(mac.line, 0, endLine, getLineEndChar(doc, endLine)),
+        selectionRange: makeRange(mac.line, mac.startChar, mac.line, mac.endChar),
+      },
+    });
+  }
+
+  items.sort((a, b) => a.line - b.line);
+  return items;
+}
+
+export function getDocumentSymbols(doc) {
+  const codeItems = buildCodeSymbols(doc);
+
+  if (!doc.shaderLab || !doc.shaderLab.sections || doc.shaderLab.sections.length === 0) {
+    return codeItems.map((it) => it.symbol);
+  }
+
+  // Build hierarchical tree for ShaderLab: Shader -> Properties / SubShader -> Pass -> code symbols
+  const nodes = doc.shaderLab.sections.map((sec) => {
+    const endLine = Math.max(sec.startLine, sec.endLine);
+    return {
+      kind: sec.kind,
+      startLine: sec.startLine,
+      endLine,
+      symbol: {
         name: sec.name,
         kind: sec.kind === "Shader" ? SymbolKind.Class : SymbolKind.Namespace,
-        range: makeRange(sec.startLine, 0, endLine, 0),
-        selectionRange: makeRange(sec.startLine, 0, sec.startLine, 0),
-      });
+        range: makeRange(sec.startLine, 0, endLine, getLineEndChar(doc, endLine)),
+        selectionRange: makeRange(sec.startLine, 0, sec.startLine, getLineEndChar(doc, sec.startLine)),
+        children: [],
+      },
+    };
+  });
+
+  // Attach Properties items to the Properties section
+  const propNode = nodes.find((n) => n.kind === "Properties");
+  const propSymbols = (doc.properties || []).map((prop) => ({
+    name: prop.name,
+    detail: `${prop.propType} = ${prop.defaultValue}`,
+    kind: SymbolKind.Property,
+    range: makeRange(prop.line, prop.startChar, prop.line, prop.endChar),
+    selectionRange: makeRange(prop.line, prop.startChar, prop.line, prop.endChar),
+  }));
+  if (propNode) {
+    propNode.symbol.children.push(...propSymbols);
+  }
+
+  // Nest section nodes by line containment (smallest enclosing container wins)
+  const roots = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const child = nodes[i];
+    let parent = null;
+    for (let j = i - 1; j >= 0; j--) {
+      const cand = nodes[j];
+      if (cand.startLine <= child.startLine && cand.endLine >= child.endLine) {
+        if (!parent || cand.endLine - cand.startLine < parent.endLine - parent.startLine) {
+          parent = cand;
+        }
+      }
     }
-    for (const prop of doc.properties) {
-      symbols.push({
-        name: prop.name,
-        detail: `${prop.propType} = ${prop.defaultValue}`,
-        kind: SymbolKind.Property,
-        range: makeRange(prop.line, prop.startChar, prop.line, prop.endChar),
-        selectionRange: makeRange(prop.line, prop.startChar, prop.line, prop.endChar),
-      });
+    if (parent) {
+      parent.symbol.children.push(child.symbol);
+    } else {
+      roots.push(child.symbol);
     }
   }
 
-  for (const st of doc.structs) {
-    symbols.push({
-      name: st.name,
-      kind: SymbolKind.Struct,
-      range: makeRange(st.line, st.startChar, st.line, st.endChar),
-      selectionRange: makeRange(st.line, st.startChar, st.line, st.endChar),
-    });
-  }
-  for (const cb of doc.cbuffers) {
-    symbols.push({
-      name: cb.name,
-      kind: SymbolKind.Module,
-      range: makeRange(cb.line, cb.startChar, cb.line, cb.endChar),
-      selectionRange: makeRange(cb.line, cb.startChar, cb.line, cb.endChar),
-    });
-  }
-  for (const fn of doc.functions) {
-    symbols.push({
-      name: fn.name,
-      detail: `(${fn.params}) -> ${fn.returnType}`,
-      kind: SymbolKind.Function,
-      range: makeRange(fn.line, fn.startChar, fn.line, fn.endChar),
-      selectionRange: makeRange(fn.line, fn.startChar, fn.line, fn.endChar),
-    });
-  }
-  for (const mac of doc.macros) {
-    symbols.push({
-      name: mac.name,
-      detail: mac.params || mac.body,
-      kind: SymbolKind.Constant,
-      range: makeRange(mac.line, mac.startChar, mac.line, mac.endChar),
-      selectionRange: makeRange(mac.line, mac.startChar, mac.line, mac.endChar),
-    });
+  // Attach HLSL symbols to the innermost enclosing Pass / SubShader / Shader section
+  for (const item of codeItems) {
+    let container = null;
+    for (const node of nodes) {
+      if (node.kind === "Properties") continue;
+      if (node.startLine <= item.line && node.endLine >= item.line) {
+        if (
+          !container ||
+          node.endLine - node.startLine < container.endLine - container.startLine
+        ) {
+          container = node;
+        }
+      }
+    }
+    if (container) {
+      container.symbol.children.push(item.symbol);
+    } else {
+      roots.push(item.symbol);
+    }
   }
 
-  return symbols;
+  if (!propNode && propSymbols.length > 0) {
+    roots.push(...propSymbols);
+  }
+
+  return roots;
 }

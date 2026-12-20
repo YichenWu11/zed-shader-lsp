@@ -4,6 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { DiagnosticSeverity } from "./builtins.mjs";
 
+const activeDxcProcs = new Map(); // uri -> { child, cancelled }
+
+export function cancelDiagnostics(uri) {
+  const active = activeDxcProcs.get(uri);
+  if (!active) return;
+  active.cancelled = true;
+  activeDxcProcs.delete(uri);
+  try {
+    active.child.kill();
+  } catch {
+    // process already exited
+  }
+}
+
 function parseDxcOutput(stderr, tempFilePath) {
   const diagnostics = [];
   const normalizedTemp = path.resolve(tempFilePath).toLowerCase();
@@ -41,19 +55,102 @@ function parseDxcOutput(stderr, tempFilePath) {
   return diagnostics;
 }
 
-function runDxc(doc, text, config) {
+export function resolveDxcPath(config = {}, env = process.env) {
+  const raw = typeof config.dxcPath === "string" ? config.dxcPath.trim() : "";
+  const lower = raw.toLowerCase();
+  if (raw && lower !== "auto" && lower !== "dxc") {
+    return raw;
+  }
+  const bundled =
+    typeof env.ZED_SHADER_LSP_BUNDLED_DXC === "string"
+      ? env.ZED_SHADER_LSP_BUNDLED_DXC.trim()
+      : "";
+  if (bundled && fs.existsSync(bundled)) {
+    return bundled;
+  }
+  return raw && lower !== "auto" ? raw : "dxc";
+}
+
+export function detectDxcTarget(doc, config = {}) {
+  const ext = path.extname(doc.filePath || "").toLowerCase();
+  let profile = config.dxcProfile || "";
+  let entry = config.dxcEntry || "";
+
+  const pragmas = doc.pragmas || [];
+  const kernelPragma = pragmas.find((p) => p.entryKind === "kernel" && p.entryName);
+  const fragPragma = pragmas.find((p) => p.entryKind === "fragment" && p.entryName);
+  const vertPragma = pragmas.find((p) => p.entryKind === "vertex" && p.entryName);
+
+  if (!profile) {
+    if (ext === ".compute" || kernelPragma) {
+      profile = "cs_6_0";
+    } else if (fragPragma) {
+      profile = "ps_6_0";
+    } else if (vertPragma) {
+      profile = "vs_6_0";
+    } else {
+      const hasNumthreads = (doc.maskedLines || doc.lines || []).some((l) =>
+        /\[\s*numthreads\s*\(/i.test(l)
+      );
+      profile = hasNumthreads ? "cs_6_0" : "ps_6_0";
+    }
+  }
+
+  if (!entry) {
+    if (profile.startsWith("cs_")) {
+      if (kernelPragma) {
+        entry = kernelPragma.entryName;
+      } else {
+        const csFn = (doc.functions || []).find((fn) => fn.name === "CSMain");
+        entry = csFn ? csFn.name : (doc.functions?.[0]?.name || "CSMain");
+      }
+    } else if (profile.startsWith("vs_")) {
+      entry = vertPragma?.entryName || "vert";
+    } else if (fragPragma) {
+      entry = fragPragma.entryName;
+    } else {
+      const hasMain = (doc.functions || []).some((fn) => fn.name === "main");
+      const hasFrag = (doc.functions || []).some((fn) => fn.name === "frag");
+      entry = hasMain ? "main" : hasFrag ? "frag" : "main";
+    }
+  }
+
+  return { profile, entry };
+}
+
+function buildDxcEnv(dxcPath, env = process.env) {
+  const bundledLib =
+    typeof env.ZED_SHADER_LSP_BUNDLED_DXC_LIB === "string"
+      ? env.ZED_SHADER_LSP_BUNDLED_DXC_LIB.trim()
+      : "";
+  const bundledBin =
+    typeof env.ZED_SHADER_LSP_BUNDLED_DXC === "string"
+      ? env.ZED_SHADER_LSP_BUNDLED_DXC.trim()
+      : "";
+  if (!bundledLib || !bundledBin || path.resolve(dxcPath) !== path.resolve(bundledBin)) {
+    return env;
+  }
+  const nextEnv = { ...env };
+  const sep = process.platform === "win32" ? ";" : ":";
+  const prevLd = nextEnv.LD_LIBRARY_PATH || "";
+  nextEnv.LD_LIBRARY_PATH = prevLd ? `${bundledLib}${sep}${prevLd}` : bundledLib;
+  return nextEnv;
+}
+
+function runDxc(doc, text, includeResolver, config) {
   return new Promise((resolve) => {
     const ext = path.extname(doc.filePath || "").toLowerCase();
     // Skip .shader (ShaderLab wrapper) and .ush (include-only headers) unless explicitly forced
     if (ext === ".shader" || ext === ".ush") {
-      resolve([]);
+      resolve({ diagnostics: [], cancelled: false });
       return;
     }
 
-    const dxcPath = config.dxcPath || "dxc";
-    const profile =
-      config.dxcProfile || (ext === ".compute" ? "cs_6_0" : "ps_6_0");
-    const entry = config.dxcEntry || (ext === ".compute" ? "CSMain" : "main");
+    cancelDiagnostics(doc.uri);
+
+    const dxcPath = resolveDxcPath(config);
+    const dxcEnv = buildDxcEnv(dxcPath);
+    const { profile, entry } = detectDxcTarget(doc, config);
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "zed-shader-lsp-"));
     const tempFile = path.join(tempDir, path.basename(doc.filePath || "shader.hlsl"));
 
@@ -61,29 +158,46 @@ function runDxc(doc, text, config) {
       fs.writeFileSync(tempFile, text, "utf8");
     } catch {
       fs.rmSync(tempDir, { recursive: true, force: true });
-      resolve([]);
+      resolve({ diagnostics: [], cancelled: false });
       return;
     }
 
-    const args = ["-T", profile, "-E", entry, "-I", path.dirname(doc.filePath || ".")];
-    if (Array.isArray(config.includeDirs)) {
-      for (const dir of config.includeDirs) {
-        args.push("-I", dir);
-      }
+    const args = ["-T", profile, "-E", entry];
+    const includeDirs =
+      includeResolver && typeof includeResolver.getAdditionalIncludeDirs === "function"
+        ? includeResolver.getAdditionalIncludeDirs(doc.filePath)
+        : [path.dirname(doc.filePath || "."), ...(config.includeDirs || [])];
+    for (const dir of includeDirs) {
+      args.push("-I", dir);
     }
     if (Array.isArray(config.dxcArgs)) {
       args.push(...config.dxcArgs);
     }
     args.push("-Fo", path.join(tempDir, "out.dxil"), tempFile);
 
-    execFile(dxcPath, args, { timeout: 5000, windowsHide: true }, (_err, _stdout, stderr) => {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-      if (!stderr) {
-        resolve([]);
-        return;
+    const record = { child: null, cancelled: false };
+    const child = execFile(
+      dxcPath,
+      args,
+      { timeout: 5000, windowsHide: true, env: dxcEnv },
+      (_err, _stdout, stderr) => {
+        if (activeDxcProcs.get(doc.uri) === record) {
+          activeDxcProcs.delete(doc.uri);
+        }
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        if (record.cancelled) {
+          resolve({ diagnostics: [], cancelled: true });
+          return;
+        }
+        if (!stderr) {
+          resolve({ diagnostics: [], cancelled: false });
+          return;
+        }
+        resolve({ diagnostics: parseDxcOutput(String(stderr), tempFile), cancelled: false });
       }
-      resolve(parseDxcOutput(String(stderr), tempFile));
-    });
+    );
+    record.child = child;
+    activeDxcProcs.set(doc.uri, record);
   });
 }
 
@@ -124,7 +238,13 @@ export async function computeDiagnostics(doc, text, includeResolver, config = {}
 
   // Optional DXC validation (off by default so Unity/UE engine dialect files stay quiet)
   if (config.enableDxc) {
-    const dxcDiagnostics = await runDxc(doc, text, config);
+    const { diagnostics: dxcDiagnostics, cancelled } = await runDxc(
+      doc,
+      text,
+      includeResolver,
+      config
+    );
+    if (cancelled) return null;
     diagnostics.push(...dxcDiagnostics);
   }
 

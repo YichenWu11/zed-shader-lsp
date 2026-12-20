@@ -26,8 +26,20 @@ export const SymbolKind = {
   Property: 7,
   Field: 8,
   Function: 12,
+  Variable: 13,
   Constant: 14,
   Struct: 23,
+};
+
+export const InsertTextFormat = {
+  PlainText: 1,
+  Snippet: 2,
+};
+
+export const DocumentHighlightKind = {
+  Text: 1,
+  Read: 2,
+  Write: 3,
 };
 
 export const DiagnosticSeverity = {
@@ -198,14 +210,32 @@ export const HLSL_SEMANTICS = [
 export const ENGINE_MACROS = [
   // Unity SRP / URP / Built-in
   ["TEXTURE2D", "TEXTURE2D(textureName)", "Unity SRP macro: declares a 2D texture."],
+  ["TEXTURE2D_X", "TEXTURE2D_X(textureName)", "Unity XR/SRP macro: declares a stereo-aware 2D texture."],
+  ["TEXTURECUBE", "TEXTURECUBE(textureName)", "Unity SRP macro: declares a cubemap texture."],
+  ["TEXTURE3D", "TEXTURE3D(textureName)", "Unity SRP macro: declares a 3D volume texture."],
+  ["TEXTURE2D_ARRAY", "TEXTURE2D_ARRAY(textureName)", "Unity SRP macro: declares a 2D texture array."],
   ["SAMPLER", "SAMPLER(samplerName)", "Unity SRP macro: declares a sampler state."],
+  ["SAMPLER_CMP", "SAMPLER_CMP(samplerName)", "Unity SRP macro: declares a comparison sampler state."],
   ["SAMPLE_TEXTURE2D", "SAMPLE_TEXTURE2D(textureName, samplerName, coord2)", "Unity SRP macro: samples a 2D texture."],
+  ["SAMPLE_TEXTURE2D_X", "SAMPLE_TEXTURE2D_X(textureName, samplerName, coord2)", "Unity XR/SRP macro: samples a stereo-aware 2D texture."],
   ["SAMPLE_TEXTURE2D_LOD", "SAMPLE_TEXTURE2D_LOD(textureName, samplerName, coord2, lod)", "Unity SRP macro: samples a 2D texture at explicit mip level."],
+  ["SAMPLE_TEXTURE2D_BIAS", "SAMPLE_TEXTURE2D_BIAS(textureName, samplerName, coord2, bias)", "Unity SRP macro: samples a 2D texture with mip bias."],
+  ["SAMPLE_TEXTURECUBE", "SAMPLE_TEXTURECUBE(textureName, samplerName, coord3)", "Unity SRP macro: samples a cubemap texture."],
+  ["SAMPLE_TEXTURECUBE_LOD", "SAMPLE_TEXTURECUBE_LOD(textureName, samplerName, coord3, lod)", "Unity SRP macro: samples a cubemap texture at explicit mip level."],
   ["TRANSFORM_TEX", "TRANSFORM_TEX(tex, name)", "Unity macro: applies _ST tiling and offset to UVs."],
   ["CBUFFER_START", "CBUFFER_START(name)", "Unity SRP macro: begins a constant buffer (SRP Batcher compatible)."],
   ["CBUFFER_END", "CBUFFER_END", "Unity SRP macro: ends a constant buffer."],
   ["UNITY_MATRIX_MVP", "UNITY_MATRIX_MVP", "Unity built-in model-view-projection matrix."],
   ["UNITY_INITIALIZE_OUTPUT", "UNITY_INITIALIZE_OUTPUT(type, name)", "Unity macro: zero-initializes a struct variable."],
+  ["UNITY_VERTEX_INPUT_INSTANCE_ID", "UNITY_VERTEX_INPUT_INSTANCE_ID", "Unity instancing macro: adds instanceID field to vertex input struct."],
+  ["UNITY_SETUP_INSTANCE_ID", "UNITY_SETUP_INSTANCE_ID(input)", "Unity instancing macro: initializes instancing ID in shader stage."],
+  ["UNITY_TRANSFER_INSTANCE_ID", "UNITY_TRANSFER_INSTANCE_ID(input, output)", "Unity instancing macro: copies instance ID from vertex input to output."],
+  ["UNITY_VERTEX_OUTPUT_STEREO", "UNITY_VERTEX_OUTPUT_STEREO", "Unity XR macro: adds stereo target eye index field to interpolators."],
+  ["TransformObjectToHClip", "TransformObjectToHClip(float3 positionOS)", "Unity SRP helper: transforms object-space position to clip space."],
+  ["TransformObjectToWorld", "TransformObjectToWorld(float3 positionOS)", "Unity SRP helper: transforms object-space position to world space."],
+  ["TransformObjectToWorldNormal", "TransformObjectToWorldNormal(float3 normalOS)", "Unity SRP helper: transforms object-space normal to normalized world space."],
+  ["TransformWorldToHClip", "TransformWorldToHClip(float3 positionWS)", "Unity SRP helper: transforms world-space position to clip space."],
+  ["UnityObjectToClipPos", "UnityObjectToClipPos(float3 pos)", "Unity Built-in helper: transforms object-space position to clip space."],
   // Unreal Engine
   ["BRANCH", "BRANCH", "UE attribute macro: prefer dynamic branching."],
   ["FLATTEN", "FLATTEN", "UE attribute macro: prefer predication/flattening."],
@@ -215,7 +245,122 @@ export const ENGINE_MACROS = [
   ["SHADER_PARAMETER", "SHADER_PARAMETER(type, name)", "UE shader parameter macro."],
   ["BEGIN_SHADER_PARAMETER_STRUCT", "BEGIN_SHADER_PARAMETER_STRUCT(Name, ...)", "UE macro: begins shader parameter struct."],
   ["END_SHADER_PARAMETER_STRUCT", "END_SHADER_PARAMETER_STRUCT()", "UE macro: ends shader parameter struct."],
+  ["Texture2DSample", "Texture2DSample(Tex, Sampler, UV)", "UE helper: samples a 2D texture with sampler."],
+  ["Texture2DSampleLevel", "Texture2DSampleLevel(Tex, Sampler, UV, Mip)", "UE helper: samples a 2D texture at explicit mip level."],
 ];
+
+export const SHADERLAB_STATE_VALUES = {
+  Cull: [
+    ["Back", "Cull back-facing polygons (default)"],
+    ["Front", "Cull front-facing polygons"],
+    ["Off", "Disable face culling (double-sided)"],
+  ],
+  ZWrite: [
+    ["On", "Write fragment depth to depth buffer (default)"],
+    ["Off", "Do not write to depth buffer (typical for transparent shaders)"],
+  ],
+  ZTest: [
+    ["LEqual", "Pass if depth <= buffer (default)"],
+    ["Less", "Pass if depth < buffer"],
+    ["Equal", "Pass if depth == buffer"],
+    ["GEqual", "Pass if depth >= buffer"],
+    ["Greater", "Pass if depth > buffer"],
+    ["NotEqual", "Pass if depth != buffer"],
+    ["Always", "Always pass depth test"],
+  ],
+  Blend: [
+    ["Off", "Disable alpha blending"],
+    ["SrcAlpha OneMinusSrcAlpha", "Traditional alpha transparency"],
+    ["One OneMinusSrcAlpha", "Premultiplied alpha blending"],
+    ["One One", "Additive blending"],
+    ["OneMinusDstColor One", "Soft additive blending"],
+    ["DstColor Zero", "Multiplicative blending"],
+    ["DstColor SrcColor", "2x multiplicative blending"],
+  ],
+  BlendOp: [
+    ["Add", "Add source and destination (default)"],
+    ["Sub", "Subtract destination from source"],
+    ["RevSub", "Subtract source from destination"],
+    ["Min", "Minimum of source and destination"],
+    ["Max", "Maximum of source and destination"],
+  ],
+  ColorMask: [
+    ["RGBA", "Write all color channels"],
+    ["RGB", "Write RGB channels only"],
+    ["0", "Disable color buffer writes (depth/stencil only)"],
+  ],
+  AlphaToMask: [
+    ["On", "Enable alpha-to-coverage"],
+    ["Off", "Disable alpha-to-coverage"],
+  ],
+};
+
+export const RESOURCE_METHODS = {
+  Texture2D: [
+    ["Sample", "Sample(SamplerState s, float2 location)", "Samples the texture using a sampler state."],
+    ["SampleLevel", "SampleLevel(SamplerState s, float2 location, float lod)", "Samples the texture at an explicit mipmap level."],
+    ["SampleBias", "SampleBias(SamplerState s, float2 location, float bias)", "Samples the texture with a mipmap bias."],
+    ["SampleGrad", "SampleGrad(SamplerState s, float2 location, float2 ddx, float2 ddy)", "Samples the texture using explicit screen-space derivatives."],
+    ["SampleCmp", "SampleCmp(SamplerComparisonState s, float2 location, float compareValue)", "Samples and compares against a reference value."],
+    ["SampleCmpLevelZero", "SampleCmpLevelZero(SamplerComparisonState s, float2 location, float compareValue)", "Samples mip 0 and compares against a reference value."],
+    ["Load", "Load(int3 location)", "Reads texel data without filtering (x, y, mip)."],
+    ["Gather", "Gather(SamplerState s, float2 location)", "Gathers the 4 red-channel texels used in bilinear filtering."],
+    ["GetDimensions", "GetDimensions(out uint width, out uint height)", "Gets texture dimensions."],
+  ],
+  Texture2DArray: [
+    ["Sample", "Sample(SamplerState s, float3 location)", "Samples the 2D texture array (u, v, slice)."],
+    ["SampleLevel", "SampleLevel(SamplerState s, float3 location, float lod)", "Samples the 2D texture array at an explicit mip level."],
+    ["Load", "Load(int4 location)", "Reads texel data without filtering (x, y, slice, mip)."],
+    ["GetDimensions", "GetDimensions(out uint width, out uint height, out uint elements)", "Gets texture array dimensions."],
+  ],
+  Texture3D: [
+    ["Sample", "Sample(SamplerState s, float3 location)", "Samples the 3D volume texture."],
+    ["SampleLevel", "SampleLevel(SamplerState s, float3 location, float lod)", "Samples the 3D volume texture at an explicit mip level."],
+    ["Load", "Load(int4 location)", "Reads voxel data without filtering (x, y, z, mip)."],
+    ["GetDimensions", "GetDimensions(out uint width, out uint height, out uint depth)", "Gets 3D texture dimensions."],
+  ],
+  TextureCube: [
+    ["Sample", "Sample(SamplerState s, float3 location)", "Samples the cubemap using a 3D direction vector."],
+    ["SampleLevel", "SampleLevel(SamplerState s, float3 location, float lod)", "Samples the cubemap at an explicit mip level."],
+    ["GetDimensions", "GetDimensions(out uint width, out uint height)", "Gets cubemap face dimensions."],
+  ],
+  Texture2DMS: [
+    ["Load", "Load(int2 location, int sampleIndex)", "Reads a specific MSAA sample without filtering."],
+    ["GetDimensions", "GetDimensions(out uint width, out uint height, out uint numberOfSamples)", "Gets MSAA texture dimensions and sample count."],
+  ],
+  RWTexture2D: [
+    ["GetDimensions", "GetDimensions(out uint width, out uint height)", "Gets RWTexture2D dimensions."],
+  ],
+  RWTexture3D: [
+    ["GetDimensions", "GetDimensions(out uint width, out uint height, out uint depth)", "Gets RWTexture3D dimensions."],
+  ],
+  StructuredBuffer: [
+    ["Load", "Load(int location)", "Loads an element at the specified index."],
+    ["GetDimensions", "GetDimensions(out uint numStructs, out uint stride)", "Gets element count and byte stride."],
+  ],
+  RWStructuredBuffer: [
+    ["Load", "Load(int location)", "Loads an element at the specified index."],
+    ["GetDimensions", "GetDimensions(out uint numStructs, out uint stride)", "Gets element count and byte stride."],
+    ["IncrementCounter", "IncrementCounter()", "Atomically increments the hidden counter."],
+    ["DecrementCounter", "DecrementCounter()", "Atomically decrements the hidden counter."],
+  ],
+  ByteAddressBuffer: [
+    ["Load", "Load(uint address)", "Loads a 32-bit uint at byte offset."],
+    ["Load2", "Load2(uint address)", "Loads a uint2 at byte offset."],
+    ["Load3", "Load3(uint address)", "Loads a uint3 at byte offset."],
+    ["Load4", "Load4(uint address)", "Loads a uint4 at byte offset."],
+    ["GetDimensions", "GetDimensions(out uint dim)", "Gets buffer size in bytes."],
+  ],
+  RWByteAddressBuffer: [
+    ["Load", "Load(uint address)", "Loads a 32-bit uint at byte offset."],
+    ["Store", "Store(uint address, uint value)", "Stores a 32-bit uint at byte offset."],
+    ["Store2", "Store2(uint address, uint2 value)", "Stores a uint2 at byte offset."],
+    ["Store3", "Store3(uint address, uint3 value)", "Stores a uint3 at byte offset."],
+    ["Store4", "Store4(uint address, uint4 value)", "Stores a uint4 at byte offset."],
+    ["InterlockedAdd", "InterlockedAdd(uint dest, uint value, out uint original_value)", "Atomic add at byte address."],
+    ["GetDimensions", "GetDimensions(out uint dim)", "Gets buffer size in bytes."],
+  ],
+};
 
 export const SHADERLAB_KEYWORDS = [
   ["Shader", "Declares a Unity ShaderLab shader."],
@@ -275,19 +420,45 @@ export const PRAGMA_DIRECTIVES = [
 ];
 
 export const BUILTIN_HOVER_MAP = new Map();
+export const BUILTIN_SIGNATURES = new Map();
+export const BUILTIN_NAMES = new Set();
+
+function parseSignatureParams(sig) {
+  const lp = sig.indexOf("(");
+  const rp = sig.lastIndexOf(")");
+  if (lp === -1 || rp <= lp) return null;
+  const inner = sig.slice(lp + 1, rp).trim();
+  if (!inner) return [];
+  return inner.split(",").map((p) => p.trim()).filter(Boolean);
+}
 
 for (const [name, desc] of HLSL_TYPES) {
   BUILTIN_HOVER_MAP.set(name, `\`\`\`hlsl\n${name}\n\`\`\`\n\n${desc}`);
+  BUILTIN_NAMES.add(name);
+}
+for (const kw of HLSL_KEYWORDS) {
+  BUILTIN_NAMES.add(kw);
 }
 for (const [name, sig, desc] of HLSL_INTRINSICS) {
   BUILTIN_HOVER_MAP.set(name, `\`\`\`hlsl\n${sig}\n\`\`\`\n\n${desc}`);
+  BUILTIN_NAMES.add(name);
+  const params = parseSignatureParams(sig);
+  if (params !== null) {
+    BUILTIN_SIGNATURES.set(name, { label: sig, params, documentation: desc });
+  }
 }
 for (const [name, desc] of HLSL_SEMANTICS) {
   BUILTIN_HOVER_MAP.set(name, `**HLSL Semantic**: \`${name}\`\n\n${desc}`);
+  BUILTIN_NAMES.add(name);
 }
 for (const [name, sig, desc] of ENGINE_MACROS) {
   BUILTIN_HOVER_MAP.set(name, `\`\`\`hlsl\n${sig}\n\`\`\`\n\n${desc}`);
+  const params = parseSignatureParams(sig);
+  if (params !== null) {
+    BUILTIN_SIGNATURES.set(name, { label: sig, params, documentation: desc });
+  }
 }
 for (const [name, desc] of SHADERLAB_KEYWORDS) {
   BUILTIN_HOVER_MAP.set(name, `**ShaderLab**: \`${name}\`\n\n${desc}`);
+  BUILTIN_NAMES.add(name);
 }

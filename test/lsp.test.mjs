@@ -5,9 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { detectDxcTarget, resolveDxcPath } from "../server/diagnostics.mjs";
+import { extractSymbolsFromText } from "../server/indexer.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SERVER_PATH = path.resolve(__dirname, "..", "server", "index.mjs");
+const REPO_ROOT = path.resolve(__dirname, "..");
+const SERVER_PATH = path.resolve(REPO_ROOT, "server", "index.mjs");
 const UNITY_ROOT = path.resolve(__dirname, "fixtures", "unity");
 const UE_ROOT = path.resolve(__dirname, "fixtures", "ue");
 
@@ -109,6 +112,16 @@ function posOf(text, needle, occurrence = 0) {
   return { line: before.length - 1, character: before[before.length - 1].length };
 }
 
+function flattenSymbols(symbols, out = []) {
+  for (const sym of symbols || []) {
+    out.push(sym);
+    if (Array.isArray(sym.children)) {
+      flattenSymbols(sym.children, out);
+    }
+  }
+  return out;
+}
+
 test("Unity ShaderLab + HLSL completion, hover, definition, and outline", async () => {
   const client = new LspTestClient();
   const shaderPath = path.join(UNITY_ROOT, "Assets", "Shaders", "SampleLit.shader");
@@ -134,15 +147,19 @@ test("Unity ShaderLab + HLSL completion, hover, definition, and outline", async 
     const diags = await client.waitForDiagnostics(shaderUri);
     assert.equal(diags.length, 0, "valid .shader should have no diagnostics");
 
-    // Outline symbols
+    // Hierarchical outline symbols
     const symbols = await client.request("textDocument/documentSymbol", {
       textDocument: { uri: shaderUri },
     });
-    const symNames = new Set(symbols.map((s) => s.name));
-    assert.ok(symNames.has('Shader "Custom/SampleLit"'));
+    assert.equal(symbols.length, 1, "Shader should be the root document symbol");
+    assert.equal(symbols[0].name, 'Shader "Custom/SampleLit"');
+    const allSyms = flattenSymbols(symbols);
+    const symNames = new Set(allSyms.map((s) => s.name));
+    assert.ok(symNames.has("Properties"));
     assert.ok(symNames.has('Pass "ForwardLit"'));
     assert.ok(symNames.has("_BaseColor"));
     assert.ok(symNames.has("Attributes"));
+    assert.ok(symNames.has("positionOS"), "struct fields should appear as symbol children");
     assert.ok(symNames.has("frag"));
 
     // Completion inside HLSLPROGRAM: local ShaderLab prop + included function + builtin
@@ -216,6 +233,104 @@ test("Unity ShaderLab + HLSL completion, hover, definition, and outline", async 
     const propDecl = posOf(shaderText, "_BaseColor", 0);
     assert.equal(propDef?.uri, shaderUri);
     assert.equal(propDef?.range.start.line, propDecl.line);
+
+    // Definition on #pragma fragment frag -> frag function
+    const pragmaFragPos = posOf(shaderText, "#pragma fragment frag");
+    const pragmaDef = await client.request("textDocument/definition", {
+      textDocument: { uri: shaderUri },
+      position: { line: pragmaFragPos.line, character: pragmaFragPos.character + 18 },
+    });
+    const fragDecl = posOf(shaderText, "half4 frag(");
+    assert.equal(pragmaDef?.uri, shaderUri);
+    assert.equal(pragmaDef?.range.start.line, fragDecl.line);
+
+    // Member access completion (`IN.` inside vert -> Attributes fields)
+    const inDotPos = posOf(shaderText, "IN.positionOS");
+    const memberItems = await client.request("textDocument/completion", {
+      textDocument: { uri: shaderUri },
+      position: { line: inDotPos.line, character: inDotPos.character + 3 },
+    });
+    assert.ok(memberItems.some((item) => item.label === "positionOS"));
+    assert.ok(memberItems.some((item) => item.label === "normalOS"));
+
+    // Member access hover & definition (`IN.normalWS` inside frag -> Varyings.normalWS)
+    const normalWsUse = posOf(shaderText, "IN.normalWS");
+    const fieldHover = await client.request("textDocument/hover", {
+      textDocument: { uri: shaderUri },
+      position: { line: normalWsUse.line, character: normalWsUse.character + 5 },
+    });
+    assert.ok(fieldHover?.contents?.value?.includes("struct Varyings"));
+    assert.ok(fieldHover?.contents?.value?.includes("TEXCOORD0"));
+
+    const fieldDef = await client.request("textDocument/definition", {
+      textDocument: { uri: shaderUri },
+      position: { line: normalWsUse.line, character: normalWsUse.character + 5 },
+    });
+    const normalWsDecl = posOf(shaderText, "float3 normalWS");
+    assert.equal(fieldDef?.uri, shaderUri);
+    assert.equal(fieldDef?.range.start.line, normalWsDecl.line);
+
+    // ShaderLab render state value completion (`Cull Back`)
+    const cullPos = posOf(shaderText, "Cull Back");
+    const cullVals = await client.request("textDocument/completion", {
+      textDocument: { uri: shaderUri },
+      position: { line: cullPos.line, character: cullPos.character + 6 },
+    });
+    assert.ok(cullVals.some((item) => item.label === "Back"));
+
+    // Include path completion for `Packages/`
+    const pkgLinePos = posOf(shaderText, '#include "Packages/com.unity.test-pkg');
+    const pkgItems = await client.request("textDocument/completion", {
+      textDocument: { uri: shaderUri },
+      position: { line: pkgLinePos.line, character: pkgLinePos.character + '#include "Packages/'.length },
+    });
+    assert.ok(pkgItems.some((item) => item.label === "com.unity.test-pkg/"));
+
+    // Signature help inside ComputeRimLight(IN.normalWS, float3(0, 0, 1), _RimPower)
+    const rimCallArg2 = posOf(shaderText, "_RimPower", 1);
+    const sigHelp = await client.request("textDocument/signatureHelp", {
+      textDocument: { uri: shaderUri },
+      position: { line: rimCallArg2.line, character: rimCallArg2.character + 1 },
+    });
+    assert.ok(sigHelp?.signatures?.length > 0);
+    assert.ok(sigHelp.signatures[0].label.includes("ComputeRimLight"));
+    assert.equal(sigHelp.activeParameter, 2);
+
+    // Scoped references & rename: `IN` in vert stays scoped to vert, does not touch frag
+    const vertInUse = posOf(shaderText, "IN.positionOS");
+    const vertInRefs = await client.request("textDocument/references", {
+      textDocument: { uri: shaderUri },
+      position: { line: vertInUse.line, character: vertInUse.character + 1 },
+      context: { includeDeclaration: true },
+    });
+    assert.ok(vertInRefs.length >= 3);
+    assert.ok(
+      vertInRefs.every((loc) => loc.range.start.line <= fragDecl.line - 1),
+      "Local parameter references should stay inside enclosing function"
+    );
+
+    // Document highlight on _RimPower
+    const highlights = await client.request("textDocument/documentHighlight", {
+      textDocument: { uri: shaderUri },
+      position: rimUse,
+    });
+    assert.equal(highlights.length, 2);
+
+    // PrepareRename rejects HLSL builtin type, accepts user symbol
+    const builtinFloat3 = posOf(shaderText, "float3 rim");
+    const rejectPrep = await client.request("textDocument/prepareRename", {
+      textDocument: { uri: shaderUri },
+      position: { line: builtinFloat3.line, character: builtinFloat3.character + 2 },
+    });
+    assert.equal(rejectPrep, null);
+
+    const renameEdit = await client.request("textDocument/rename", {
+      textDocument: { uri: shaderUri },
+      position: rimUse,
+      newName: "_FresnelPower",
+    });
+    assert.equal(renameEdit?.changes?.[shaderUri]?.length, 2);
+    assert.equal(renameEdit.changes[shaderUri][0].newText, "_FresnelPower");
 
     // Unclosed HLSLPROGRAM diagnostic
     client.diagnostics.delete(shaderUri);
@@ -345,4 +460,168 @@ test("Optional DXC diagnostics report real HLSL errors when dxc is available", a
     await client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Every server/*.mjs and server/package.json is embedded in src/lib.rs", () => {
+  const libRs = fs.readFileSync(path.join(REPO_ROOT, "src", "lib.rs"), "utf8");
+  const serverDir = path.join(REPO_ROOT, "server");
+  const diskFiles = fs
+    .readdirSync(serverDir)
+    .filter((name) => name === "package.json" || name.endsWith(".mjs"))
+    .sort();
+
+  assert.ok(diskFiles.length > 0, "server directory should contain bundled files");
+  for (const name of diskFiles) {
+    assert.ok(
+      libRs.includes(`include_str!("../server/${name}")`),
+      `src/lib.rs must embed server/${name} in SERVER_FILES`
+    );
+  }
+});
+
+test("resolveDxcPath honors explicit dxcPath, bundled DXC env, and fallback", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "shader-lsp-dxc-resolve-"));
+  const fakeBundled = path.join(tmpDir, "dxc.exe");
+  fs.writeFileSync(fakeBundled, "", "utf8");
+
+  try {
+    const envWithBundled = { ZED_SHADER_LSP_BUNDLED_DXC: fakeBundled };
+
+    assert.equal(resolveDxcPath({}, envWithBundled), fakeBundled);
+    assert.equal(resolveDxcPath({ dxcPath: "auto" }, envWithBundled), fakeBundled);
+    assert.equal(resolveDxcPath({ dxcPath: "dxc" }, envWithBundled), fakeBundled);
+    assert.equal(
+      resolveDxcPath({ dxcPath: "/custom/dxc" }, envWithBundled),
+      "/custom/dxc"
+    );
+    assert.equal(resolveDxcPath({ dxcPath: "auto" }, {}), "dxc");
+    assert.equal(
+      resolveDxcPath({ dxcPath: "dxc" }, { ZED_SHADER_LSP_BUNDLED_DXC: path.join(tmpDir, "missing") }),
+      "dxc"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Multi-line functions, overloads, CBUFFER_START, resource methods, and commented directives", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "shader-lsp-advanced-"));
+  const hlslPath = path.join(tmpDir, "Advanced.hlsl");
+  const hlslUri = pathToFileURL(hlslPath).href;
+  const hlslText = [
+    '// #include "CommentedOut.hlsl"',
+    "/* #define COMMENTED_MACRO 1 */",
+    "#define MULTI_MACRO(a, b) \\",
+    "    ((a) + (b))",
+    "",
+    "TEXTURE2D(_MainTex);",
+    "SAMPLER(sampler_MainTex);",
+    "",
+    "CBUFFER_START(UnityPerMaterial)",
+    "    float4 _Tint;",
+    "CBUFFER_END",
+    "",
+    "float3 BlendColor(",
+    "    float3 a,",
+    "    float3 b)",
+    "{",
+    "    return lerp(a, b, 0.5);",
+    "}",
+    "",
+    "half3 BlendColor(half3 a, half3 b, half t)",
+    "{",
+    "    return lerp(a, b, t);",
+    "}",
+    "",
+    "float4 SampleTest(float2 uv)",
+    "{",
+    "    float4 c = _MainTex.Sample(sampler_MainTex, uv);",
+    "    float3 d = BlendColor(c.rgb, _Tint.rgb);",
+    "    return float4(d, 1.0);",
+    "}",
+  ].join("\n");
+  fs.writeFileSync(hlslPath, hlslText, "utf8");
+
+  const parsed = extractSymbolsFromText(hlslUri, hlslText);
+  assert.equal(parsed.includes.length, 0, "commented #include must be ignored");
+  assert.equal(parsed.macros.length, 1, "commented #define must be ignored");
+  assert.equal(parsed.macros[0].name, "MULTI_MACRO");
+  assert.ok(parsed.macros[0].body.includes("(a) + (b)"));
+  assert.equal(parsed.cbuffers.length, 1);
+  assert.equal(parsed.cbuffers[0].name, "UnityPerMaterial");
+  assert.equal(parsed.cbuffers[0].fields[0].name, "_Tint");
+  assert.equal(
+    parsed.functions.filter((f) => f.name === "BlendColor").length,
+    2,
+    "multi-line and overloaded functions should both be indexed"
+  );
+
+  const client = new LspTestClient();
+  try {
+    await client.request("initialize", {
+      workspaceFolders: [{ uri: pathToFileURL(tmpDir).href, name: "tmp" }],
+    });
+    client.notify("initialized", {});
+    client.notify("textDocument/didOpen", {
+      textDocument: {
+        uri: hlslUri,
+        languageId: "hlsl",
+        version: 1,
+        text: hlslText,
+      },
+    });
+
+    // Resource method completion on TEXTURE2D(_MainTex)
+    const sampleDot = posOf(hlslText, "_MainTex.Sample");
+    const texMethods = await client.request("textDocument/completion", {
+      textDocument: { uri: hlslUri },
+      position: { line: sampleDot.line, character: sampleDot.character + "_MainTex.".length },
+    });
+    assert.ok(texMethods.some((i) => i.label === "Sample"));
+    assert.ok(texMethods.some((i) => i.label === "SampleLevel"));
+
+    // Signature help on resource method `_MainTex.Sample(sampler_MainTex, uv)`
+    const sampleUv = posOf(hlslText, ", uv)");
+    const texSig = await client.request("textDocument/signatureHelp", {
+      textDocument: { uri: hlslUri },
+      position: { line: sampleUv.line, character: sampleUv.character + 2 },
+    });
+    assert.ok(texSig?.signatures?.[0]?.label.includes("Texture2D.Sample"));
+    assert.equal(texSig.activeParameter, 1);
+
+    // Go-to-definition on overloaded function returns both locations
+    const callPos = posOf(hlslText, "BlendColor(c.rgb");
+    const defs = await client.request("textDocument/definition", {
+      textDocument: { uri: hlslUri },
+      position: { line: callPos.line, character: callPos.character + 3 },
+    });
+    assert.ok(Array.isArray(defs) && defs.length === 2, "overloaded function should return 2 locations");
+
+    // Builtin signature help on `lerp(a, b, 0.5)`
+    const lerpArg3 = posOf(hlslText, "0.5)");
+    const lerpSig = await client.request("textDocument/signatureHelp", {
+      textDocument: { uri: hlslUri },
+      position: { line: lerpArg3.line, character: lerpArg3.character },
+    });
+    assert.ok(lerpSig?.signatures?.[0]?.label.startsWith("lerp("));
+    assert.equal(lerpSig.activeParameter, 2);
+  } finally {
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("detectDxcTarget auto-detects compute kernel and shader stage pragmas", () => {
+  const computeDoc = extractSymbolsFromText(
+    pathToFileURL(path.resolve("Blur.compute")).href,
+    "#pragma kernel BlurMain\n[numthreads(8,8,1)]\nvoid BlurMain(uint3 id : SV_DispatchThreadID) {}\n"
+  );
+  assert.deepEqual(detectDxcTarget(computeDoc, {}), {
+    profile: "cs_6_0",
+    entry: "BlurMain",
+  });
+  assert.deepEqual(
+    detectDxcTarget(computeDoc, { dxcProfile: "cs_6_5", dxcEntry: "Custom" }),
+    { profile: "cs_6_5", entry: "Custom" }
+  );
 });

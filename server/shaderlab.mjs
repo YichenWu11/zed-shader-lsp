@@ -75,6 +75,61 @@ export function maskComments(lines) {
   });
 }
 
+/**
+ * Masks comments AND string literal contents with spaces while preserving line
+ * and column offsets, for safe identifier/reference scanning.
+ */
+export function maskCommentsAndStrings(lines) {
+  let inBlock = false;
+  return lines.map((line) => {
+    let out = "";
+    let inString = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      const next = line[i + 1];
+      if (inBlock) {
+        if (ch === "*" && next === "/") {
+          out += "  ";
+          i++;
+          inBlock = false;
+        } else {
+          out += " ";
+        }
+        continue;
+      }
+      if (inString) {
+        if (ch === "\\" && next !== undefined) {
+          out += "  ";
+          i++;
+          continue;
+        }
+        if (ch === "\"") {
+          inString = false;
+        }
+        out += " ";
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+        out += " ";
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        out += " ".repeat(line.length - i);
+        break;
+      }
+      if (ch === "/" && next === "*") {
+        out += "  ";
+        i++;
+        inBlock = true;
+        continue;
+      }
+      out += ch;
+    }
+    return out;
+  });
+}
+
 export function parseShaderLab(lines) {
   const masked = maskComments(lines);
   const codeBlocks = [];
@@ -137,19 +192,20 @@ export function parseShaderLab(lines) {
       pendingPropertiesSection = null;
     } else if (propertiesDepth !== -1 && braceDepth >= propertiesDepth) {
       const propMatch = code.match(
-        /^\s*(?:\[[^\]]*\]\s*)*([A-Za-z_]\w*)\s*\(\s*"([^"]*)"\s*,\s*((?:[^()=]|\([^)]*\))+?)\s*\)\s*=\s*(.+?)\s*$/
+        /^(\s*(?:\[[^\]]*\]\s*)*)([A-Za-z_]\w*)\s*\(\s*"([^"]*)"\s*,\s*((?:[^()=]|\([^)]*\))+?)\s*\)\s*=\s*(.+?)\s*$/
       );
       if (propMatch) {
-        const name = propMatch[1];
-        const startChar = raw.indexOf(name);
+        const leading = propMatch[1];
+        const name = propMatch[2];
+        const startChar = leading.length;
         properties.push({
           name,
-          displayName: propMatch[2],
-          propType: propMatch[3].trim(),
-          defaultValue: propMatch[4].trim(),
+          displayName: propMatch[3],
+          propType: propMatch[4].trim(),
+          defaultValue: propMatch[5].trim(),
           line: lineIdx,
-          startChar: Math.max(0, startChar),
-          endChar: Math.max(0, startChar) + name.length,
+          startChar,
+          endChar: startChar + name.length,
         });
       }
     }

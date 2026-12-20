@@ -3,10 +3,15 @@ import path from "node:path";
 import {
   getCompletions,
   getDefinition,
+  getDocumentHighlights,
   getDocumentSymbols,
   getHover,
+  getReferences,
+  getRenameEdits,
+  getSignatureHelp,
+  prepareRename,
 } from "./analyzer.mjs";
-import { computeDiagnostics } from "./diagnostics.mjs";
+import { cancelDiagnostics, computeDiagnostics } from "./diagnostics.mjs";
 import { IncludeResolver, uriToPath } from "./includes.mjs";
 import { extractSymbolsFromText, SymbolStore } from "./indexer.mjs";
 
@@ -24,7 +29,8 @@ let config = {
   maxIncludeFiles: 32,
   reportMissingIncludes: false,
   enableDxc: false,
-  dxcPath: "dxc",
+  autoDownloadDxc: true,
+  dxcPath: "auto",
   dxcArgs: [],
   debug: false,
 };
@@ -95,6 +101,7 @@ function updateDocument(uri, text) {
   const pathKey = path.resolve(uriToPath(uri)).toLowerCase();
   openDocs.set(uri, { uri, text, doc });
   openDocsByPath.set(pathKey, doc);
+  symbolStore.invalidate();
   scheduleDiagnostics(uri);
 }
 
@@ -111,7 +118,9 @@ function scheduleDiagnostics(uri, immediate = false) {
       includeResolver,
       config
     );
-    sendNotification("textDocument/publishDiagnostics", { uri, diagnostics });
+    if (diagnostics !== null && openDocs.get(uri) === entry) {
+      sendNotification("textDocument/publishDiagnostics", { uri, diagnostics });
+    }
   };
   if (immediate) {
     void run();
@@ -144,13 +153,21 @@ function handleMessage(msg) {
         completionProvider: {
           triggerCharacters: [".", "/", "\\", '"', "#", "_"],
         },
+        signatureHelpProvider: {
+          triggerCharacters: ["(", ","],
+        },
         hoverProvider: true,
         definitionProvider: true,
+        documentHighlightProvider: true,
+        referencesProvider: true,
+        renameProvider: {
+          prepareProvider: true,
+        },
         documentSymbolProvider: true,
       },
       serverInfo: {
         name: "zed-shader-lsp",
-        version: "0.1.0",
+        version: "0.2.0",
       },
     });
     return;
@@ -205,9 +222,11 @@ function handleMessage(msg) {
         openDocsByPath.delete(path.resolve(entry.doc.filePath).toLowerCase());
       }
       openDocs.delete(uri);
+      symbolStore.invalidate();
       const timer = diagTimers.get(uri);
       if (timer) clearTimeout(timer);
       diagTimers.delete(uri);
+      cancelDiagnostics(uri);
       sendNotification("textDocument/publishDiagnostics", { uri, diagnostics: [] });
     }
     return;
@@ -271,6 +290,80 @@ function handleMessage(msg) {
       return;
     }
     sendResult(id, getDocumentSymbols(entry.doc));
+    return;
+  }
+
+  if (method === "textDocument/signatureHelp") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, null);
+      return;
+    }
+    sendResult(
+      id,
+      getSignatureHelp(entry.doc, params.position, symbolStore, openDocsByPath)
+    );
+    return;
+  }
+
+  if (method === "textDocument/documentHighlight") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, []);
+      return;
+    }
+    sendResult(id, getDocumentHighlights(entry.doc, params.position));
+    return;
+  }
+
+  if (method === "textDocument/references") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, []);
+      return;
+    }
+    sendResult(
+      id,
+      getReferences(
+        entry.doc,
+        params.position,
+        params.context,
+        symbolStore,
+        openDocsByPath
+      )
+    );
+    return;
+  }
+
+  if (method === "textDocument/prepareRename") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, null);
+      return;
+    }
+    sendResult(
+      id,
+      prepareRename(entry.doc, params.position, symbolStore, openDocsByPath)
+    );
+    return;
+  }
+
+  if (method === "textDocument/rename") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, null);
+      return;
+    }
+    sendResult(
+      id,
+      getRenameEdits(
+        entry.doc,
+        params.position,
+        params.newName,
+        symbolStore,
+        openDocsByPath
+      )
+    );
     return;
   }
 

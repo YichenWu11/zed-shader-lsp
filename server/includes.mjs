@@ -248,6 +248,87 @@ export class IncludeResolver {
     return null;
   }
 
+  listUnityPackages(unityRoot) {
+    const names = new Set();
+    const pkgDir = path.join(unityRoot, "Packages");
+    if (existsDir(pkgDir)) {
+      try {
+        for (const entry of fs.readdirSync(pkgDir, { withFileTypes: true })) {
+          if (entry.isDirectory()) names.add(entry.name);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const deps = this.readUnityManifest(unityRoot);
+    for (const pkgName of Object.keys(deps)) {
+      names.add(pkgName);
+    }
+    // Ensure Library/PackageCache index is populated
+    this.getUnityPackageCacheDir(unityRoot, "");
+    const cacheIndex = this.packageCacheIndex.get(unityRoot);
+    if (cacheIndex) {
+      for (const pkgName of cacheIndex.keys()) {
+        names.add(pkgName);
+      }
+    }
+    return [...names].sort();
+  }
+
+  listUnrealPlugins(ueRoot, projectRoot) {
+    const names = new Set();
+    const roots = [];
+    if (projectRoot) roots.push(path.join(projectRoot, "Plugins"));
+    if (ueRoot) {
+      roots.push(path.join(ueRoot, "Engine", "Plugins"));
+      roots.push(path.join(ueRoot, "Engine", "Plugins", "Runtime"));
+    }
+    for (const dir of roots) {
+      if (!existsDir(dir)) continue;
+      try {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isDirectory()) names.add(entry.name);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return [...names].sort();
+  }
+
+  getAdditionalIncludeDirs(fromFile) {
+    const dirs = [];
+    const seen = new Set();
+    const add = (p) => {
+      if (!p || !existsDir(p)) return;
+      const key = path.resolve(p).toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      dirs.push(path.resolve(p));
+    };
+
+    if (fromFile) add(path.dirname(fromFile));
+    const unityRoot = fromFile ? this.detectUnityRoot(fromFile) : null;
+    if (unityRoot) {
+      add(unityRoot);
+      add(path.join(unityRoot, "Assets"));
+    }
+    const ueRoot = fromFile ? this.detectUnrealRoot(fromFile) : null;
+    if (ueRoot) {
+      add(path.join(ueRoot, "Engine", "Shaders"));
+      add(path.join(ueRoot, "Engine", "Shaders", "Public"));
+      add(path.join(ueRoot, "Engine", "Shaders", "Private"));
+    }
+    const projectRoot = fromFile ? this.detectProjectRoot(fromFile) : null;
+    if (projectRoot) {
+      add(path.join(projectRoot, "Shaders"));
+    }
+    if (Array.isArray(this.config.includeDirs)) {
+      for (const d of this.config.includeDirs) add(d);
+    }
+    return dirs;
+  }
+
   /**
    * Lists shader files/directories for completion inside #include "...".
    */
@@ -257,29 +338,100 @@ export class IncludeResolver {
     const dirPart = lastSlash >= 0 ? normalized.slice(0, lastSlash + 1) : "";
     const filePrefix = (lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized).toLowerCase();
 
-    const searchDirs = [];
-    const currentDir = path.dirname(fromFile);
-    searchDirs.push(path.resolve(currentDir, dirPart || "."));
+    const seen = new Set();
+    const results = [];
+    const pushEntry = (label, isDir) => {
+      if (seen.has(label)) return;
+      seen.add(label);
+      results.push({ label, isDir });
+    };
 
     const unityRoot = this.detectUnityRoot(fromFile);
-    if (unityRoot && dirPart.startsWith("Packages/")) {
-      const rest = dirPart.slice("Packages/".length);
-      const slashIdx = rest.indexOf("/");
-      if (slashIdx > 0) {
-        const pkgName = rest.slice(0, slashIdx);
-        const subDir = rest.slice(slashIdx + 1);
-        const pkgRoot = this.resolveUnityPackageRoot(unityRoot, pkgName);
-        if (pkgRoot) searchDirs.push(path.join(pkgRoot, subDir));
-      } else {
-        const pkgDir = path.join(unityRoot, "Packages");
-        if (existsDir(pkgDir)) searchDirs.push(pkgDir);
+    const ueRoot = this.detectUnrealRoot(fromFile);
+    const projectRoot = this.detectProjectRoot(fromFile);
+
+    // Virtual root suggestions when typing at top level
+    if (!dirPart) {
+      if (unityRoot) {
+        if ("packages/".startsWith(filePrefix)) pushEntry("Packages/", true);
+        if ("assets/".startsWith(filePrefix)) pushEntry("Assets/", true);
+      }
+      if (ueRoot && "/engine/".startsWith(filePrefix)) pushEntry("/Engine/", true);
+      if (projectRoot && "/project/".startsWith(filePrefix)) pushEntry("/Project/", true);
+      if ((ueRoot || projectRoot) && "/plugin/".startsWith(filePrefix)) {
+        pushEntry("/Plugin/", true);
       }
     }
 
-    const ueRoot = this.detectUnrealRoot(fromFile);
+    // Unity `Packages/` package name listing (includes Library/PackageCache + manifest.json)
+    if (unityRoot && dirPart === "Packages/") {
+      for (const pkgName of this.listUnityPackages(unityRoot)) {
+        if (pkgName.toLowerCase().startsWith(filePrefix)) {
+          pushEntry(`${pkgName}/`, true);
+        }
+        if (results.length >= 60) return results;
+      }
+      return results;
+    }
+
+    // UE `/Plugin/` plugin name listing
+    if ((ueRoot || projectRoot) && dirPart === "/Plugin/") {
+      for (const pluginName of this.listUnrealPlugins(ueRoot, projectRoot)) {
+        if (pluginName.toLowerCase().startsWith(filePrefix)) {
+          pushEntry(`${pluginName}/`, true);
+        }
+        if (results.length >= 60) return results;
+      }
+      return results;
+    }
+
+    const searchDirs = [];
+    const currentDir = path.dirname(fromFile);
+    if (!dirPart.startsWith("/")) {
+      searchDirs.push(path.resolve(currentDir, dirPart || "."));
+    }
+
+    if (unityRoot) {
+      if (dirPart.startsWith("Packages/")) {
+        const rest = dirPart.slice("Packages/".length);
+        const slashIdx = rest.indexOf("/");
+        if (slashIdx > 0) {
+          const pkgName = rest.slice(0, slashIdx);
+          const subDir = rest.slice(slashIdx + 1);
+          const pkgRoot = this.resolveUnityPackageRoot(unityRoot, pkgName);
+          if (pkgRoot) searchDirs.push(path.join(pkgRoot, subDir));
+        }
+      } else if (dirPart.startsWith("Assets/")) {
+        searchDirs.push(path.join(unityRoot, dirPart));
+      }
+    }
+
     if (ueRoot && dirPart.startsWith("/Engine/")) {
       const rel = dirPart.slice("/Engine/".length);
       searchDirs.push(path.join(ueRoot, "Engine", "Shaders", rel));
+      if (!rel) {
+        searchDirs.push(path.join(ueRoot, "Engine", "Shaders", "Public"));
+        searchDirs.push(path.join(ueRoot, "Engine", "Shaders", "Private"));
+      }
+    } else if (projectRoot && dirPart.startsWith("/Project/")) {
+      const rel = dirPart.slice("/Project/".length);
+      searchDirs.push(path.join(projectRoot, "Shaders", rel));
+    } else if (dirPart.startsWith("/Plugin/")) {
+      const rest = dirPart.slice("/Plugin/".length);
+      const slashIdx = rest.indexOf("/");
+      if (slashIdx > 0) {
+        const pluginName = rest.slice(0, slashIdx);
+        const subDir = rest.slice(slashIdx + 1);
+        if (projectRoot) {
+          searchDirs.push(path.join(projectRoot, "Plugins", pluginName, "Shaders", subDir));
+        }
+        if (ueRoot) {
+          searchDirs.push(path.join(ueRoot, "Engine", "Plugins", pluginName, "Shaders", subDir));
+          searchDirs.push(
+            path.join(ueRoot, "Engine", "Plugins", "Runtime", pluginName, "Shaders", subDir)
+          );
+        }
+      }
     }
 
     const extraDirs = Array.isArray(this.config.includeDirs) ? this.config.includeDirs : [];
@@ -287,8 +439,6 @@ export class IncludeResolver {
       searchDirs.push(path.resolve(dir, dirPart.startsWith("/") ? dirPart.slice(1) : dirPart));
     }
 
-    const seen = new Set();
-    const results = [];
     for (const dir of searchDirs) {
       if (!existsDir(dir)) continue;
       let entries = [];
@@ -298,14 +448,11 @@ export class IncludeResolver {
         continue;
       }
       for (const entry of entries) {
-        if (seen.has(entry.name)) continue;
         if (!entry.name.toLowerCase().startsWith(filePrefix)) continue;
         if (entry.isDirectory()) {
-          seen.add(entry.name);
-          results.push({ label: `${entry.name}/`, isDir: true });
+          pushEntry(`${entry.name}/`, true);
         } else if (SHADER_EXTS.has(path.extname(entry.name).toLowerCase())) {
-          seen.add(entry.name);
-          results.push({ label: entry.name, isDir: false });
+          pushEntry(entry.name, false);
         }
         if (results.length >= 60) return results;
       }
