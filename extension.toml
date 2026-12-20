@@ -1,0 +1,15 @@
+id = "zed-shader-lsp"
+name = "Shader LSP (Unity ShaderLab / HLSL / UE)"
+version = "0.1.0"
+schema_version = 1
+authors = ["Local Developer"]
+description = "Lightweight shader syntax and LSP support for Unity (ShaderLab, HLSL, cginc, compute) and Unreal Engine (usf, ush)."
+repository = "https://github.com/YichenWu11/zed-shader-lsp"
+
+[grammars.hlsl]
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-hlsl"
+rev = "bab9111922d53d43668fabb61869bec51bbcb915"
+
+[language_servers.zed-shader-lsp]
+name = "Zed Shader LSP"
+languages = ["HLSL", "ShaderLab"]

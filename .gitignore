@@ -1,0 +1,19 @@
+# Rust / Zed Wasm build artifacts
+/target/
+*.wasm
+/grammars/
+
+# Node.js
+node_modules/
+npm-debug.log*
+
+# Editor / OS
+.zed/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temp / cache
+*.log
+*.tmp

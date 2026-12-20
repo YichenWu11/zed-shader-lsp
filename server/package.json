@@ -1,0 +1,17 @@
+{
+  "name": "zed-shader-lsp-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency LSP server for Unity ShaderLab/HLSL and Unreal Engine .usf/.ush shaders.",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "zed-shader-lsp": "./index.mjs"
+  },
+  "scripts": {
+    "start": "node ./index.mjs --stdio",
+    "test": "node --test ../test/lsp.test.mjs"
+  }
+}

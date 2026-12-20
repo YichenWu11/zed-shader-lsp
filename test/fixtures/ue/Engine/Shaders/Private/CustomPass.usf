@@ -1,0 +1,10 @@
+#include "/Engine/Public/Platform.ush"
+
+float4 MainPS(float2 UV : TEXCOORD0) : SV_Target0
+{
+    FMaterialSample Sample;
+    Sample.BaseColor = float3(UV, 0.5);
+    Sample.Metallic = 0.0;
+    float3 Lit = EvalUnrealDiffuse(Sample, 0.8);
+    return float4(Lit, 1.0);
+}

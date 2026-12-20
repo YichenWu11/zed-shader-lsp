@@ -1,0 +1,14 @@
+#pragma once
+
+#define UE_TEST_EPSILON 1e-5
+
+struct FMaterialSample
+{
+    float3 BaseColor;
+    float Metallic;
+};
+
+float3 EvalUnrealDiffuse(FMaterialSample Sample, float NdotL)
+{
+    return Sample.BaseColor * saturate(NdotL);
+}
