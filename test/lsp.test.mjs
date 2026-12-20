@@ -765,3 +765,190 @@ test("Unity TEXTURE2D_SAMPLER2D, pragma keywords, workspace/symbol, foldingRange
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("v0.4 reading aids: #include_with_pragmas, CGIncludes, UE uplugin, Buffer[i].field, Call().field, typedef, #ifdef, #endif hover & inlayHint", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "shader-lsp-v04-"));
+
+  // Fake Unity CGIncludes dir + nested UE plugin layout
+  const cgIncludesDir = path.join(tmpDir, "FakeUnityEditor", "Editor", "Data", "CGIncludes");
+  fs.mkdirSync(cgIncludesDir, { recursive: true });
+  const unityCgPath = path.join(cgIncludesDir, "UnityCG.cginc");
+  fs.writeFileSync(unityCgPath, "float4 UnityObjectToClipPos(float3 pos) { return float4(pos, 1); }\n", "utf8");
+
+  const ueProjDir = path.join(tmpDir, "UEProj");
+  const pluginDir = path.join(ueProjDir, "Plugins", "Marketplace", "VolumetricFX");
+  const pluginShadersDir = path.join(pluginDir, "Shaders");
+  fs.mkdirSync(pluginShadersDir, { recursive: true });
+  fs.writeFileSync(path.join(ueProjDir, "Demo.uproject"), JSON.stringify({ EngineAssociation: "5.4" }), "utf8");
+  fs.writeFileSync(path.join(pluginDir, "VolumetricFX.uplugin"), "{}", "utf8");
+  const fxHeaderPath = path.join(pluginShadersDir, "FogCommon.ush");
+  fs.writeFileSync(fxHeaderPath, "float ComputeFogDensity(float d) { return saturate(d); }\n", "utf8");
+
+  const extraHelperPath = path.join(tmpDir, "StandaloneTypes.hlsl");
+  fs.writeFileSync(
+    extraHelperPath,
+    [
+      "struct LightInfo",
+      "{",
+      "    real3 direction;",
+      "    real3 color;",
+      "};",
+      "",
+      "LightInfo GetMainLight(float3 posWS)",
+      "{",
+      "    LightInfo l;",
+      "    return l;",
+      "}",
+    ].join("\n"),
+    "utf8"
+  );
+
+  const mainPath = path.join(tmpDir, "ReaderTest.hlsl");
+  const mainUri = pathToFileURL(mainPath).href;
+  const mainText = [
+    '#include_with_pragmas "UnityCG.cginc"',
+    '#pragma multi_compile _ _FOG_VOLUMETRIC',
+    "#define MY_FEATURE_FLAG 1",
+    "",
+    "struct Particle",
+    "{",
+    "    float3 position;",
+    "    real3 velocity;",
+    "};",
+    "",
+    "typedef Particle ParticleData;",
+    "StructuredBuffer<ParticleData> _Particles;",
+    "",
+    "float4 Evaluate(uint3 id : SV_DispatchThreadID)",
+    "{",
+    "    real4 acc = 0;",
+    "#ifdef _FOG_VOLUMETRIC",
+    "    float3 v = _Particles[id.x].velocity;",
+    "    real3 d = GetMainLight(v).direction;",
+    "    real3 swz = acc.rgb;",
+    "    float3 a = v + d;",
+    "    float3 b = a + swz;",
+    "    acc.xyz = b;",
+    "#endif",
+    "    return acc;",
+    "}",
+  ].join("\n");
+  fs.writeFileSync(mainPath, mainText, "utf8");
+
+  const ueShaderPath = path.join(ueProjDir, "Shaders", "UsePlugin.usf");
+  fs.mkdirSync(path.dirname(ueShaderPath), { recursive: true });
+  const ueShaderUri = pathToFileURL(ueShaderPath).href;
+  const ueShaderText = '#include "/Plugin/VolumetricFX/FogCommon.ush"\nfloat main() { return ComputeFogDensity(0.5); }\n';
+  fs.writeFileSync(ueShaderPath, ueShaderText, "utf8");
+
+  const client = new LspTestClient();
+  try {
+    const init = await client.request("initialize", {
+      workspaceFolders: [{ uri: pathToFileURL(tmpDir).href, name: "tmp" }],
+      initializationOptions: {
+        unityEditorPath: path.join(tmpDir, "FakeUnityEditor"),
+      },
+    });
+    assert.equal(init.capabilities.inlayHintProvider, true);
+    client.notify("initialized", {});
+
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: mainUri, languageId: "hlsl", version: 1, text: mainText },
+    });
+    client.notify("textDocument/didOpen", {
+      textDocument: { uri: ueShaderUri, languageId: "hlsl", version: 1, text: ueShaderText },
+    });
+
+    // 1. #include_with_pragmas "UnityCG.cginc" resolves via unityEditorPath -> CGIncludes
+    const cgPos = posOf(mainText, "UnityCG.cginc");
+    const cgDef = await client.request("textDocument/definition", {
+      textDocument: { uri: mainUri },
+      position: { line: cgPos.line, character: cgPos.character + 2 },
+    });
+    assert.equal(cgDef?.uri, pathToFileURL(unityCgPath).href);
+
+    // 2. Nested UE .uplugin resolution for /Plugin/VolumetricFX/FogCommon.ush
+    const ueIncPos = posOf(ueShaderText, "/Plugin/VolumetricFX/FogCommon.ush");
+    const ueIncDef = await client.request("textDocument/definition", {
+      textDocument: { uri: ueShaderUri },
+      position: { line: ueIncPos.line, character: ueIncPos.character + 5 },
+    });
+    assert.equal(ueIncDef?.uri, pathToFileURL(fxHeaderPath).href);
+
+    // 3. StructuredBuffer<typedef> subscript member completion, hover, definition (`_Particles[id.x].velocity`)
+    const bufDot = posOf(mainText, "_Particles[id.x].velocity");
+    const bufComp = await client.request("textDocument/completion", {
+      textDocument: { uri: mainUri },
+      position: { line: bufDot.line, character: bufDot.character + "_Particles[id.x].".length },
+    });
+    assert.ok(bufComp.some((i) => i.label === "velocity"));
+    assert.ok(bufComp.some((i) => i.label === "position"));
+
+    const bufHover = await client.request("textDocument/hover", {
+      textDocument: { uri: mainUri },
+      position: { line: bufDot.line, character: bufDot.character + "_Particles[id.x].vel".length },
+    });
+    assert.ok(bufHover?.contents?.value?.includes("struct Particle"));
+
+    // 4. Function call return-type chain (`GetMainLight(v).direction` from unopened StandaloneTypes.hlsl!)
+    const callDot = posOf(mainText, "GetMainLight(v).direction");
+    const callComp = await client.request("textDocument/completion", {
+      textDocument: { uri: mainUri },
+      position: { line: callDot.line, character: callDot.character + "GetMainLight(v).".length },
+    });
+    assert.ok(callComp.some((i) => i.label === "direction"));
+    assert.ok(callComp.some((i) => i.label === "color"));
+
+    const callFieldDef = await client.request("textDocument/definition", {
+      textDocument: { uri: mainUri },
+      position: { line: callDot.line, character: callDot.character + "GetMainLight(v).dir".length },
+    });
+    assert.equal(callFieldDef?.uri, pathToFileURL(extraHelperPath).href);
+
+    // 5. Workspace fallback hover on standalone symbol `GetMainLight`
+    const callHover = await client.request("textDocument/hover", {
+      textDocument: { uri: mainUri },
+      position: { line: callDot.line, character: callDot.character + 4 },
+    });
+    assert.ok(callHover?.contents?.value?.includes("LightInfo GetMainLight"));
+    assert.ok(callHover?.contents?.value?.includes("workspace"));
+
+    // 6. Unity `real4` vector swizzle completion (`acc.rgb`)
+    const realDot = posOf(mainText, "acc.rgb");
+    const swzComp = await client.request("textDocument/completion", {
+      textDocument: { uri: mainUri },
+      position: { line: realDot.line, character: realDot.character + "acc.".length },
+    });
+    assert.ok(swzComp.some((i) => i.label === "rgb"));
+    assert.ok(swzComp.some((i) => i.label === "xyzw"));
+
+    // 7. #ifdef completion suggests #pragma multi_compile keyword & #define macro
+    const ifdefPos = posOf(mainText, "#ifdef _FOG_VOLUMETRIC");
+    const ifdefComp = await client.request("textDocument/completion", {
+      textDocument: { uri: mainUri },
+      position: { line: ifdefPos.line, character: ifdefPos.character + "#ifdef ".length },
+    });
+    assert.ok(ifdefComp.some((i) => i.label === "_FOG_VOLUMETRIC"));
+    assert.ok(ifdefComp.some((i) => i.label === "MY_FEATURE_FLAG"));
+
+    // 8. Hover on #endif & textDocument/inlayHint shows closing `#ifdef _FOG_VOLUMETRIC`
+    const endifPos = posOf(mainText, "#endif");
+    const endifHover = await client.request("textDocument/hover", {
+      textDocument: { uri: mainUri },
+      position: { line: endifPos.line, character: endifPos.character + 2 },
+    });
+    assert.ok(endifHover?.contents?.value?.includes("#ifdef _FOG_VOLUMETRIC"));
+
+    const hints = await client.request("textDocument/inlayHint", {
+      textDocument: { uri: mainUri },
+      range: { start: { line: 0, character: 0 }, end: { line: 30, character: 0 } },
+    });
+    assert.ok(
+      hints.some((h) => h.position.line === endifPos.line && h.label.includes("#ifdef _FOG_VOLUMETRIC")),
+      `Expected #endif inlay hint, got: ${JSON.stringify(hints)}`
+    );
+  } finally {
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

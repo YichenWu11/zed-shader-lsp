@@ -8,6 +8,7 @@ import {
   getDocumentSymbols,
   getFoldingRanges,
   getHover,
+  getInlayHints,
   getReferences,
   getRenameEdits,
   getSignatureHelp,
@@ -28,10 +29,13 @@ const diagTimers = new Map();
 let config = {
   includeDirs: [],
   unityProjectRoot: null,
+  unityEditorPath: null,
+  unityCGIncludesDir: null,
   unrealEngineRoot: null,
   maxIncludeDepth: 3,
   maxIncludeFiles: 32,
   maxWorkspaceFiles: 500,
+  inlayHints: true,
   reportMissingIncludes: false,
   enableDxc: false,
   autoDownloadDxc: true,
@@ -174,10 +178,11 @@ function handleMessage(msg) {
         workspaceSymbolProvider: true,
         foldingRangeProvider: true,
         codeActionProvider: true,
+        inlayHintProvider: true,
       },
       serverInfo: {
         name: "zed-shader-lsp",
-        version: "0.3.0",
+        version: "0.4.0",
       },
     });
     return;
@@ -253,7 +258,8 @@ function handleMessage(msg) {
       params.position,
       includeResolver,
       symbolStore,
-      openDocsByPath
+      openDocsByPath,
+      workspaceIndex
     );
     sendResult(id, items);
     return;
@@ -270,7 +276,8 @@ function handleMessage(msg) {
       params.position,
       includeResolver,
       symbolStore,
-      openDocsByPath
+      openDocsByPath,
+      workspaceIndex
     );
     sendResult(id, hover);
     return;
@@ -327,6 +334,16 @@ function handleMessage(msg) {
       return;
     }
     sendResult(id, getCodeActions(entry.doc, params?.range, params?.context));
+    return;
+  }
+
+  if (method === "textDocument/inlayHint") {
+    const entry = openDocs.get(params?.textDocument?.uri);
+    if (!entry) {
+      sendResult(id, []);
+      return;
+    }
+    sendResult(id, getInlayHints(entry.doc, params?.range, config));
     return;
   }
 

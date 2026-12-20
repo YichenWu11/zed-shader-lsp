@@ -202,6 +202,9 @@ export class WorkspaceIndex {
       for (const st of doc.structs || []) {
         consider(st.name, SymbolKind.Struct, doc.uri, st.line, st.startChar, st.endChar, fileLabel);
       }
+      for (const td of doc.typedefs || []) {
+        consider(td.name, SymbolKind.Class, doc.uri, td.line, td.startChar, td.endChar, fileLabel);
+      }
       for (const cb of doc.cbuffers || []) {
         consider(cb.name, SymbolKind.Module, doc.uri, cb.line, cb.startChar, cb.endChar, fileLabel);
       }
@@ -222,6 +225,7 @@ export class WorkspaceIndex {
       for (const [kind, list] of [
         ["function", doc.functions || []],
         ["struct", doc.structs || []],
+        ["typedef", doc.typedefs || []],
         ["cbuffer", doc.cbuffers || []],
         ["macro", doc.macros || []],
         ["property", doc.properties || []],

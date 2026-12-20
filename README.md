@@ -32,17 +32,18 @@ zed-shader-lsp/
   - 上下文感知与优先级排序补全：
     - `HLSLPROGRAM`/`CGPROGRAM` 外补全 ShaderLab 关键字、常用代码块片段与渲染状态值（`Cull` / `ZWrite` / `ZTest` / `Blend` 等）
     - 块内补全函数参数、局部变量、当前文件及递归 `#include` 符号、ShaderLab Property、`CBUFFER_START` 成员、`TEXTURE2D`/`SAMPLER` 资源、引擎宏与 HLSL 内建
-  - **成员访问补全/悬停/跳转（`.`）**：支持 `struct` 字段（含跨文件与链式访问）、HLSL 向量 swizzle 及 `Texture2D`/`StructuredBuffer`/`ByteAddressBuffer` 等资源方法（支持 `TEXTURE2D_SAMPLER2D`、`TEXTURE2D_PARAM` 等双参数宏）
-  - `#pragma` 指令与入口函数补全（`#pragma vertex/fragment/kernel <fn>`），支持 `#pragma` 入口名 F12 跳转，以及 `#pragma multi_compile` / `shader_feature` 变体关键字索引与跳转
-  - `#include "..."` 路径补全与解析：支持相对路径、Unity `Packages/`（自动汇总 `Packages/`、`manifest.json` 与 `Library/PackageCache/`）与 `Assets/`
-  - 多行函数声明/定义、函数重载（F12 返回多定义位置）、多行 `#define` 宏解析，自动忽略注释内的 `#include`/`#define`
+  - **成员访问补全/悬停/跳转（`.`）**：支持 `struct` 字段（含跨文件、链式访问、`typedef`/`using` 类型别名）、`StructuredBuffer<T>[i].field` 下标成员、函数返回值链式调用（如 `GetMainLight(...).direction`）、HLSL/Unity `real4` 向量 swizzle 及 `Texture2D`/`StructuredBuffer`/`ByteAddressBuffer` 等资源方法（支持 `TEXTURE2D_SAMPLER2D`、`TEXTURE2D_PARAM` 等双参数宏）
+  - `#pragma` 指令与入口函数补全（`#pragma vertex/fragment/kernel <fn>`），支持 `#pragma` 入口名 F12 跳转，以及 `#pragma multi_compile` / `shader_feature` 变体关键字索引、跳转与 `#ifdef` / `defined(...)` 补全
+  - `#include "..."` 与 `#include_with_pragmas "..."` 路径补全与解析：支持相对路径、Unity `Packages/`（自动汇总 `Packages/`、`manifest.json` 与 `Library/PackageCache/`）、`Assets/` 以及自动探测本机 Unity Hub `CGIncludes`（`UnityCG.cginc` 等内置头文件）
+  - 多行函数声明/定义、函数重载（F12 返回多定义位置）、多行 `#define` 宏与 `typedef`/`using` 别名解析，自动忽略注释内的 `#include`/`#define`
   - **函数签名提示（Signature Help）**：支持项目函数（含重载）、函数宏、资源方法及 HLSL/引擎内建函数参数高亮
-  - **全局工作区符号搜索（`workspace/symbol`，Zed `Ctrl+T`）与跨文件回退跳转/引用**：未显式 `#include` 或未打开的工程 Shader 文件中的函数/结构体/宏也可搜索、跳转与查找引用
+  - **全局工作区符号搜索（`workspace/symbol`，Zed `Ctrl+T`）与跨文件回退悬停/跳转/引用**：未显式 `#include` 或未打开的工程 Shader 文件中的函数/结构体/宏也可搜索、悬停、跳转与查找引用
+  - **长区块阅读辅助**：悬停 `#endif` / `ENDHLSL` 显示对应起始条件与行号，并对较长 `#if..#endif` 与 `HLSLPROGRAM..ENDHLSL` 区块提供行尾 Inlay Hint（可通过 `"inlayHints": false` 关闭）
   - **同文件高亮（Document Highlight）与安全重命名（Rename）**：函数局部变量/参数重命名自动限定在当前函数作用域内
   - **层级大纲（Outline）与代码折叠（Folding Range）**：支持 `Shader` / `Properties` / `SubShader` / `Pass` / `HLSLPROGRAM` / `HLSLINCLUDE` / `struct` / `cbuffer` / 函数 / `#if..#endif` 折叠
   - **语法高亮与安全诊断 + 快速修复（Code Action）**：高亮 HLSL 内建类型、语义（`SV_Target` 等）、宏与 ShaderLab 渲染状态值；检查未闭合的 `HLSLPROGRAM`/`CGPROGRAM` 与 `#if`/`#ifdef`/`#ifndef` 并提供一键补全修复
 - **Unreal Engine（`.usf` / `.ush`）**
-  - `#include "/Engine/..."`、`"/Project/..."`、`"/Plugin/<Name>/..."` 虚拟路径解析、跳转与路径补全
+  - `#include "/Engine/..."`、`"/Project/..."`、`"/Plugin/<Name>/..."` 虚拟路径解析、跳转与路径补全（支持读取 `.uproject` 的 `EngineAssociation` 自动定位引擎目录，并自动递归扫描 `*.uplugin` 识别任意嵌套插件目录）
   - **默认关闭 DXC 与缺失 `#include` 报错**，避免 UE 运行期生成头文件和引擎方言产生满屏误报
 - **可选 DXC 校验（自动托管）**
   - 开启 `enableDxc: true` 后自动按 `#pragma kernel/vertex/fragment` 或 `[numthreads]` 推断入口与 profile、自动注入工程 include 目录，并在快速编辑时取消过期 DXC 子进程
@@ -113,9 +114,10 @@ zed-shader-lsp/
 - 如需启用 DXC 校验，将 `"enableDxc": true` 并重启语言服务即可自动下载并缓存官方 DXC；若希望指向本机已安装的 DXC，可将 `"dxcPath"` 填为具体路径（并可设 `"autoDownloadDxc": false`）。
 - 如在本地修改 `server/` 脚本调试且不想每次重编译 Wasm，可选配 `"serverPath": "<path-to>/zed-shader-lsp/server/index.mjs"` 临时覆盖内置服务端。
 - 如打开的大型工程不在工作区根目录内，还可显式指定：
-  - `"unityProjectRoot": "<path-to>/UnityProject"`
+  - `"unityProjectRoot": "<path-to>/UnityProject"` / `"unityEditorPath": "<path-to>/UnityEditor"` / `"unityCGIncludesDir": "<path-to>/CGIncludes"`
   - `"unrealEngineRoot": "<path-to>/UnrealEngine"`
   - `"maxIncludeDepth": 3` / `"maxIncludeFiles": 32` / `"maxWorkspaceFiles": 500`
+  - `"inlayHints": true`（关闭 `#endif` / `ENDHLSL` 行尾阅读提示可设为 `false`）
   - `"dxcProfile": "ps_6_0"` / `"dxcEntry": "main"` / `"dxcArgs": []`
   - `"debug": true`（在 Zed 日志中查看服务端 stderr 输出）
 

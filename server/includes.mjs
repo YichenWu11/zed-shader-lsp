@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -58,6 +59,9 @@ export class IncludeResolver {
     this.workspaceRoots = [];
     this.unityManifestCache = new Map();
     this.packageCacheIndex = new Map();
+    this.unityCGIncludesCache = new Map();
+    this.uePluginMapCache = new Map();
+    this.uprojectUnrealCache = new Map();
   }
 
   setWorkspaceRoots(roots) {
@@ -68,6 +72,9 @@ export class IncludeResolver {
     this.config = { ...this.config, ...config };
     this.unityManifestCache.clear();
     this.packageCacheIndex.clear();
+    this.unityCGIncludesCache.clear();
+    this.uePluginMapCache.clear();
+    this.uprojectUnrealCache.clear();
   }
 
   detectUnityRoot(fromFile) {
@@ -83,9 +90,144 @@ export class IncludeResolver {
     );
   }
 
+  detectUnityCGIncludesDir(unityRoot) {
+    if (this.config.unityCGIncludesDir && existsDir(this.config.unityCGIncludesDir)) {
+      return path.resolve(this.config.unityCGIncludesDir);
+    }
+
+    const cacheKey = unityRoot || "__global__";
+    if (this.unityCGIncludesCache.has(cacheKey)) {
+      return this.unityCGIncludesCache.get(cacheKey);
+    }
+
+    const checkEditorBase = (baseDir) => {
+      if (!baseDir) return null;
+      for (const rel of [
+        ["Editor", "Data", "CGIncludes"],
+        ["Data", "CGIncludes"],
+        ["Contents", "CGIncludes"],
+        ["Unity.app", "Contents", "CGIncludes"],
+        ["CGIncludes"],
+      ]) {
+        const cand = path.join(baseDir, ...rel);
+        if (existsDir(cand)) return cand;
+      }
+      return null;
+    };
+
+    let found = checkEditorBase(this.config.unityEditorPath);
+
+    if (!found) {
+      let version = "";
+      if (unityRoot) {
+        const versionFile = path.join(unityRoot, "ProjectSettings", "ProjectVersion.txt");
+        try {
+          const text = fs.readFileSync(versionFile, "utf8");
+          const match = text.match(/m_EditorVersion:\s*(\S+)/);
+          if (match) version = match[1].trim();
+        } catch {
+          // no ProjectVersion.txt
+        }
+      }
+
+      const hubRoots = [];
+      if (process.platform === "win32") {
+        if (process.env.PROGRAMFILES) {
+          hubRoots.push(path.join(process.env.PROGRAMFILES, "Unity", "Hub", "Editor"));
+        }
+        if (process.env["PROGRAMFILES(X86)"]) {
+          hubRoots.push(path.join(process.env["PROGRAMFILES(X86)"], "Unity", "Hub", "Editor"));
+        }
+      } else if (process.platform === "darwin") {
+        hubRoots.push("/Applications/Unity/Hub/Editor");
+      } else {
+        hubRoots.push(path.join(os.homedir(), "Unity", "Hub", "Editor"));
+      }
+
+      if (version) {
+        for (const hubRoot of hubRoots) {
+          found = checkEditorBase(path.join(hubRoot, version));
+          if (found) break;
+        }
+      }
+
+      // Fallback to latest installed Unity Editor in Unity Hub if exact project version isn't installed
+      if (!found) {
+        for (const hubRoot of hubRoots) {
+          if (!existsDir(hubRoot)) continue;
+          try {
+            const versions = fs
+              .readdirSync(hubRoot)
+              .sort()
+              .reverse();
+            for (const ver of versions) {
+              found = checkEditorBase(path.join(hubRoot, ver));
+              if (found) break;
+            }
+          } catch {
+            // ignore
+          }
+          if (found) break;
+        }
+      }
+    }
+
+    this.unityCGIncludesCache.set(cacheKey, found || null);
+    return found || null;
+  }
+
+  detectUnrealRootFromProject(projectRoot) {
+    if (!projectRoot) return null;
+    if (this.uprojectUnrealCache.has(projectRoot)) {
+      return this.uprojectUnrealCache.get(projectRoot);
+    }
+
+    let found = null;
+    try {
+      const uprojectFile = fs
+        .readdirSync(projectRoot)
+        .find((name) => name.endsWith(".uproject"));
+      if (uprojectFile) {
+        const parsed = JSON.parse(
+          fs.readFileSync(path.join(projectRoot, uprojectFile), "utf8")
+        );
+        const assoc = typeof parsed.EngineAssociation === "string" ? parsed.EngineAssociation.trim() : "";
+        if (assoc) {
+          const candidates = [];
+          if (/^\d+\.\d+/.test(assoc)) {
+            if (process.platform === "win32" && process.env.PROGRAMFILES) {
+              candidates.push(path.join(process.env.PROGRAMFILES, "Epic Games", `UE_${assoc}`));
+            } else if (process.platform === "darwin") {
+              candidates.push(path.join("/Users/Shared/Epic Games", `UE_${assoc}`));
+            } else {
+              candidates.push(path.join(os.homedir(), "UnrealEngine"));
+            }
+          } else if (existsDir(assoc)) {
+            candidates.push(assoc);
+          }
+          for (const cand of candidates) {
+            if (existsDir(path.join(cand, "Engine", "Shaders"))) {
+              found = path.resolve(cand);
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore malformed uproject
+    }
+
+    this.uprojectUnrealCache.set(projectRoot, found);
+    return found;
+  }
+
   detectUnrealRoot(fromFile) {
     if (this.config.unrealEngineRoot) {
       return path.resolve(this.config.unrealEngineRoot);
+    }
+    const envRoot = process.env.UNREAL_ENGINE_ROOT || process.env.UE_ROOT;
+    if (envRoot && existsDir(path.join(envRoot, "Engine", "Shaders"))) {
+      return path.resolve(envRoot);
     }
     const startDir = path.dirname(fromFile);
     const hit = findUp(startDir, (dir) =>
@@ -97,7 +239,73 @@ export class IncludeResolver {
         return root;
       }
     }
+    const projectRoot = this.detectProjectRoot(fromFile);
+    if (projectRoot) {
+      const fromProj = this.detectUnrealRootFromProject(projectRoot);
+      if (fromProj) return fromProj;
+    }
     return null;
+  }
+
+  getUnrealPluginShaderMap(ueRoot, projectRoot) {
+    const cacheKey = `${ueRoot || ""}|${projectRoot || ""}`;
+    if (this.uePluginMapCache.has(cacheKey)) {
+      return this.uePluginMapCache.get(cacheKey);
+    }
+
+    const pluginMap = new Map(); // lowerName -> { name, shadersDir }
+    const scanRoots = [];
+    if (projectRoot) scanRoots.push(path.join(projectRoot, "Plugins"));
+    if (ueRoot) scanRoots.push(path.join(ueRoot, "Engine", "Plugins"));
+
+    const skipDirs = new Set([
+      ".git",
+      "intermediate",
+      "binaries",
+      "content",
+      "source",
+      "resources",
+      "shaders",
+      "saved",
+    ]);
+
+    const scanDir = (dir, depth) => {
+      if (depth > 4 || !existsDir(dir)) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      let hasUplugin = false;
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.endsWith(".uplugin")) {
+          hasUplugin = true;
+          const pluginName = entry.name.slice(0, -".uplugin".length);
+          const shadersDir = path.join(dir, "Shaders");
+          if (existsDir(shadersDir)) {
+            const key = pluginName.toLowerCase();
+            if (!pluginMap.has(key)) {
+              pluginMap.set(key, { name: pluginName, shadersDir });
+            }
+          }
+        }
+      }
+      if (hasUplugin) return;
+
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (skipDirs.has(entry.name.toLowerCase())) continue;
+        scanDir(path.join(dir, entry.name), depth + 1);
+      }
+    };
+
+    for (const root of scanRoots) {
+      scanDir(root, 0);
+    }
+
+    this.uePluginMapCache.set(cacheKey, pluginMap);
+    return pluginMap;
   }
 
   detectProjectRoot(fromFile) {
@@ -198,6 +406,17 @@ export class IncludeResolver {
         candidates.push(path.join(unityRoot, cleaned));
       } else if (cleaned.startsWith("Assets/")) {
         candidates.push(path.join(unityRoot, cleaned));
+      } else {
+        // Unity Built-in CGIncludes (e.g. UnityCG.cginc, AutoLight.cginc, Lighting.cginc)
+        const cgIncludes = this.detectUnityCGIncludesDir(unityRoot);
+        if (cgIncludes) {
+          candidates.push(path.join(cgIncludes, cleaned));
+        }
+      }
+    } else if (this.config.unityCGIncludesDir || this.config.unityEditorPath) {
+      const cgIncludes = this.detectUnityCGIncludesDir(null);
+      if (cgIncludes) {
+        candidates.push(path.join(cgIncludes, cleaned));
       }
     }
 
@@ -223,6 +442,11 @@ export class IncludeResolver {
       if (slashIdx > 0) {
         const pluginName = rest.slice(0, slashIdx);
         const subPath = rest.slice(slashIdx + 1);
+        const pluginMap = this.getUnrealPluginShaderMap(ueRoot, projectRoot);
+        const discovered = pluginMap.get(pluginName.toLowerCase());
+        if (discovered) {
+          candidates.push(path.join(discovered.shadersDir, subPath));
+        }
         if (projectRoot) {
           candidates.push(path.join(projectRoot, "Plugins", pluginName, "Shaders", subPath));
         }
@@ -277,6 +501,10 @@ export class IncludeResolver {
 
   listUnrealPlugins(ueRoot, projectRoot) {
     const names = new Set();
+    const pluginMap = this.getUnrealPluginShaderMap(ueRoot, projectRoot);
+    for (const info of pluginMap.values()) {
+      names.add(info.name);
+    }
     const roots = [];
     if (projectRoot) roots.push(path.join(projectRoot, "Plugins"));
     if (ueRoot) {
@@ -312,6 +540,8 @@ export class IncludeResolver {
     if (unityRoot) {
       add(unityRoot);
       add(path.join(unityRoot, "Assets"));
+      const cgIncludes = this.detectUnityCGIncludesDir(unityRoot);
+      if (cgIncludes) add(cgIncludes);
     }
     const ueRoot = fromFile ? this.detectUnrealRoot(fromFile) : null;
     if (ueRoot) {
@@ -403,6 +633,9 @@ export class IncludeResolver {
         }
       } else if (dirPart.startsWith("Assets/")) {
         searchDirs.push(path.join(unityRoot, dirPart));
+      } else if (!dirPart.startsWith("/")) {
+        const cgIncludes = this.detectUnityCGIncludesDir(unityRoot);
+        if (cgIncludes) searchDirs.push(path.join(cgIncludes, dirPart));
       }
     }
 
@@ -422,6 +655,11 @@ export class IncludeResolver {
       if (slashIdx > 0) {
         const pluginName = rest.slice(0, slashIdx);
         const subDir = rest.slice(slashIdx + 1);
+        const pluginMap = this.getUnrealPluginShaderMap(ueRoot, projectRoot);
+        const discovered = pluginMap.get(pluginName.toLowerCase());
+        if (discovered) {
+          searchDirs.push(path.join(discovered.shadersDir, subDir));
+        }
         if (projectRoot) {
           searchDirs.push(path.join(projectRoot, "Plugins", pluginName, "Shaders", subDir));
         }

@@ -90,6 +90,14 @@ export function stripTypeTemplate(typeStr) {
   return lt >= 0 ? trimmed.slice(0, lt).trim() : trimmed;
 }
 
+export function extractTemplateArg(typeStr) {
+  if (!typeStr) return "";
+  const lt = typeStr.indexOf("<");
+  const gt = typeStr.lastIndexOf(">");
+  if (lt === -1 || gt <= lt) return "";
+  return typeStr.slice(lt + 1, gt).trim();
+}
+
 function splitTopLevelCommas(text) {
   const parts = [];
   let depthParen = 0;
@@ -171,6 +179,7 @@ function parseSingleParam(rawParam) {
     name,
     type,
     baseType: stripTypeTemplate(type),
+    elementType: stripTypeTemplate(extractTemplateArg(type)),
     qualifiers,
     semantic,
   };
@@ -343,14 +352,15 @@ function parseVariableDeclarations(code, lineIdx, uri, scopeStartLine = -1, scop
 
   // Standard HLSL declaration: [qualifiers] Type name [array] [: SEMANTIC] [= expr] ;
   const declMatch = code.match(
-    /^(\s*(?:(?:inline|static|extern|export|groupshared|precise|linear|centroid|nointerpolation|noperspective|sample|const|uniform|volatile|row_major|column_major|snorm|unorm|globallycoherent)\s+)*)([A-Za-z_]\w*(?:\s*<[^>]+>)?)\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?::\s*([A-Za-z_]\w*(?:\([^)]*\))?))?\s*(?:=|;|,)/
+    /^(\s*(?:(?:inline|static|extern|export|groupshared|precise|linear|centroid|nointerpolation|noperspective|sample|const|uniform|volatile|row_major|column_major|snorm|unorm|globallycoherent)\s+)*)([A-Za-z_]\w*(?:\s*<[^>]+>)?)\s+([A-Za-z_]\w*)(\s*\[[^\]]*\])?\s*(?::\s*([A-Za-z_]\w*(?:\([^)]*\))?))?\s*(?:=|;|,)/
   );
   if (!declMatch) return [];
 
   const leading = declMatch[1];
   const rawType = declMatch[2].replace(/\s+/g, "");
   const firstName = declMatch[3];
-  const semantic = (declMatch[4] || "").trim();
+  const isArray = Boolean(declMatch[4]);
+  const semantic = (declMatch[5] || "").trim();
 
   if (CONTROL_WORDS.has(rawType) || CONTROL_WORDS.has(firstName)) return [];
   // Reject function calls or assignments accidentally matched
@@ -359,17 +369,22 @@ function parseVariableDeclarations(code, lineIdx, uri, scopeStartLine = -1, scop
   const afterTypeIdx = leading.length + declMatch[2].length;
   const startChar = code.indexOf(firstName, afterTypeIdx);
   const semPart = semantic ? ` : ${semantic}` : "";
+  const baseType = stripTypeTemplate(rawType);
+  const templateArg = stripTypeTemplate(extractTemplateArg(rawType));
+  const elementType = templateArg || (isArray ? baseType : "");
 
   const results = [
     {
       name: firstName,
       type: rawType,
-      baseType: stripTypeTemplate(rawType),
+      baseType,
+      elementType,
+      isArray,
       semantic,
       line: lineIdx,
       startChar: Math.max(0, startChar),
       endChar: Math.max(0, startChar) + firstName.length,
-      signature: `${rawType} ${firstName}${semPart}`,
+      signature: `${rawType} ${firstName}${isArray ? "[]" : ""}${semPart}`,
       scopeStartLine,
       scopeEndLine,
       uri,
@@ -536,6 +551,7 @@ export function extractSymbolsFromText(uri, text) {
   const functions = [];
   const structs = [];
   const cbuffers = [];
+  const typedefs = [];
   const macros = [];
   const variables = [];
   const includes = [];
@@ -594,7 +610,8 @@ export function extractSymbolsFromText(uri, text) {
     }
 
     // Directives: match on `code` (comment-masked!) so commented directives are ignored
-    const incMatch = code.match(/^\s*#\s*include\s*([<"])([^>"]+)[>"]/);
+    // Supports both `#include "..."` and Unity `#include_with_pragmas "..."`
+    const incMatch = code.match(/^\s*#\s*(?:include|include_with_pragmas)\s*([<"])([^>"]+)[>"]/);
     if (incMatch) {
       const target = incMatch[2];
       const startChar = code.indexOf(target);
@@ -749,6 +766,48 @@ export function extractSymbolsFromText(uri, text) {
       activeCbuffer.obj.endLine = lineIdx;
       activeCbuffer = null;
       continue;
+    }
+
+    // Detect typedef / using type aliases: `typedef float3 Vec3;` or `using Vec3 = float3;`
+    if (!activeStruct && !activeFunction) {
+      const tdMatch = code.match(
+        /^\s*typedef\s+(?:(?:const|row_major|column_major|precise|snorm|unorm)\s+)*([A-Za-z_]\w*(?:\s*<[^>]+>)?)\s+([A-Za-z_]\w*)\s*;/
+      );
+      if (tdMatch) {
+        const targetType = tdMatch[1].replace(/\s+/g, "");
+        const aliasName = tdMatch[2];
+        const startChar = code.lastIndexOf(aliasName, code.indexOf(";"));
+        typedefs.push({
+          name: aliasName,
+          targetType,
+          baseTargetType: stripTypeTemplate(targetType),
+          line: lineIdx,
+          startChar: Math.max(0, startChar),
+          endChar: Math.max(0, startChar) + aliasName.length,
+          signature: `typedef ${targetType} ${aliasName};`,
+          uri,
+        });
+        continue;
+      }
+      const usingMatch = code.match(
+        /^\s*using\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*(?:\s*<[^>]+>)?)\s*;/
+      );
+      if (usingMatch) {
+        const aliasName = usingMatch[1];
+        const targetType = usingMatch[2].replace(/\s+/g, "");
+        const startChar = code.indexOf(aliasName, code.indexOf("using") + 5);
+        typedefs.push({
+          name: aliasName,
+          targetType,
+          baseTargetType: stripTypeTemplate(targetType),
+          line: lineIdx,
+          startChar: Math.max(0, startChar),
+          endChar: Math.max(0, startChar) + aliasName.length,
+          signature: `using ${aliasName} = ${targetType};`,
+          uri,
+        });
+        continue;
+      }
     }
 
     // Detect struct declaration
@@ -963,6 +1022,7 @@ export function extractSymbolsFromText(uri, text) {
     functions,
     structs,
     cbuffers,
+    typedefs,
     macros,
     variables,
     properties,
